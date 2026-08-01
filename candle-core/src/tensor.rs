@@ -640,6 +640,7 @@ impl Tensor {
     unary_op!(sqrt, Sqrt);
     unary_op!(gelu, Gelu);
     unary_op!(gelu_erf, GeluErf);
+    unary_op!(gelu_erf_bwd, GeluErfBwd);
     unary_op!(erf, Erf);
     unary_op!(relu, Relu);
     unary_op!(silu, Silu);
