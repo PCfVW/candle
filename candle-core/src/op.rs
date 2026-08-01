@@ -62,6 +62,7 @@ pub enum UnaryOp {
     Sqrt,
     Gelu,
     GeluErf,
+    GeluErfBwd,
     Erf,
     Relu,
     Silu,
@@ -377,6 +378,7 @@ pub struct Sqr;
 pub struct Sqrt;
 pub struct Gelu;
 pub struct GeluErf;
+pub struct GeluErfBwd;
 pub struct Erf;
 pub struct Relu;
 pub struct Silu;
@@ -992,6 +994,54 @@ impl UnaryOpT for Round {
     #[inline(always)]
     fn f8e4m3(v: f8e4m3) -> f8e4m3 {
         v.round()
+    }
+}
+
+impl UnaryOpT for GeluErfBwd {
+    const NAME: &'static str = "gelu_erf_bwd";
+    const KERNEL: &'static str = "ugelu_erf_bwd";
+    const V: Self = GeluErfBwd;
+    #[inline(always)]
+    fn bf16(v: bf16) -> bf16 {
+        bf16::from_f64(Self::f64(v.to_f64()))
+    }
+    #[inline(always)]
+    fn f16(v: f16) -> f16 {
+        f16::from_f64(Self::f64(v.to_f64()))
+    }
+    #[inline(always)]
+    fn f32(v: f32) -> f32 {
+        (crate::cpu::erf::erf_f32(v * std::f32::consts::FRAC_1_SQRT_2) + 1.) * 0.5
+            + v * (-v * v / 2.).exp() * 0.398_942_3_f32
+    }
+    #[inline(always)]
+    fn f64(v: f64) -> f64 {
+        (crate::cpu::erf::erf_f64(v * std::f64::consts::FRAC_1_SQRT_2) + 1.) * 0.5
+            + v * (-v * v / 2.).exp() * 0.398_942_280_401_432_7_f64
+    }
+    #[inline(always)]
+    fn u8(_: u8) -> u8 {
+        0
+    }
+    #[inline(always)]
+    fn u32(_: u32) -> u32 {
+        0
+    }
+    #[inline(always)]
+    fn i16(_: i16) -> i16 {
+        0
+    }
+    #[inline(always)]
+    fn i32(_: i32) -> i32 {
+        0
+    }
+    #[inline(always)]
+    fn i64(_: i64) -> i64 {
+        0
+    }
+    #[inline(always)]
+    fn f8e4m3(v: f8e4m3) -> f8e4m3 {
+        f8e4m3::from_f32(Self::f32(v.to_f32()))
     }
 }
 

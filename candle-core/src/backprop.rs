@@ -574,13 +574,13 @@ impl Tensor {
                         grads.accumulate(arg, &(&grad * erf_grad)?)?;
                     }
                     Op::Unary(arg, UnaryOp::GeluErf) => {
-                        // d/dx gelu_erf(x) = 0.5 + 0.398942 e^(-x^2/2) x + 0.5 erf(x/sqrt(2))
-                        let neg_half_square = (arg.sqr()?.neg()? / 2.)?;
-                        let scaled_exp_arg = (0.398942 * neg_half_square.exp()? * arg)?;
-                        let arg_scaled_sqrt = (arg / 2f64.sqrt())?;
-                        let erf_scaled_sqrt = (0.5 * arg_scaled_sqrt.erf()?)?;
-                        let gelu_erf_grad = (0.5 + scaled_exp_arg + erf_scaled_sqrt)?;
-                        grads.accumulate(arg, &(&grad * gelu_erf_grad)?)?;
+                        // d/dx gelu_erf(x) = Phi(x) + x * phi(x), computed by a single fused
+                        // kernel; the composed chain it replaces was seven full-tensor launches
+                        // on the widest activations in a transformer (the MLP hidden).
+                        grads.accumulate(arg, &(&grad * arg.gelu_erf_bwd()?)?)?;
+                    }
+                    Op::Unary(_, UnaryOp::GeluErfBwd) => {
+                        Err(Error::BackwardNotSupported { op: "gelu-erf-bwd" })?
                     }
                     Op::Unary(arg, UnaryOp::Relu) => {
                         let relu_grad = arg.ge(&arg.zeros_like()?)?.to_dtype(arg.dtype())?;

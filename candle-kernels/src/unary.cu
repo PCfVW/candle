@@ -33,6 +33,14 @@ __device__ __forceinline__ T gelu_erf_fwd(T x) {
   return x * normcdfg(x);
 }
 
+// d/dx gelu_erf(x) = Phi(x) + x * phi(x), with Phi the standard normal CDF and phi its
+// density. Used by the backward pass; computing it in one kernel replaces the chain of
+// sqr/neg/exp/mul/add launches the autograd rule otherwise composes.
+template<typename T>
+__device__ __forceinline__ T gelu_erf_bwd_fn(T x) {
+  return normcdfg(x) + x * expg(-x * x / (T)2.0) * (T)0.3989422804014327;
+}
+
 template<typename T>
 __device__ __forceinline__ T gelu_fwd(T x) {
     T x_sq = x * x;
@@ -200,6 +208,7 @@ UNARY_OP(__nv_bfloat16, usqr_bf16, x*x)
 UNARY_OP(__nv_bfloat16, usqrt_bf16, sqrtg(x))
 UNARY_OP(__nv_bfloat16, ugelu_bf16, gelu_fwd(x))
 UNARY_OP(__nv_bfloat16, ugelu_erf_bf16, gelu_erf_fwd(x))
+UNARY_OP(__nv_bfloat16, ugelu_erf_bwd_bf16, gelu_erf_bwd_fn(x))
 UNARY_OP(__nv_bfloat16, urelu_bf16, relu_fwd(x))
 UNARY_OP1(__nv_bfloat16, uelu_bf16, elu_fwd(x, param))
 UNARY_OP1(__nv_bfloat16, upowf_bf16, powg(x, param))
@@ -227,6 +236,7 @@ UNARY_OP(__nv_fp8_e4m3, usqr_fp8_e4m3, __nv_fp8_e4m3(F8E4M3_TO_FLOAT(x)*F8E4M3_T
 UNARY_OP(__nv_fp8_e4m3, usqrt_fp8_e4m3, sqrtg(x))
 UNARY_OP(__nv_fp8_e4m3, ugelu_fp8_e4m3, __nv_fp8_e4m3(gelu_fwd(F8E4M3_TO_FLOAT(x))))
 UNARY_OP(__nv_fp8_e4m3, ugelu_erf_fp8_e4m3, __nv_fp8_e4m3(gelu_erf_fwd(F8E4M3_TO_FLOAT(x))))
+UNARY_OP(__nv_fp8_e4m3, ugelu_erf_bwd_fp8_e4m3, __nv_fp8_e4m3(gelu_erf_bwd_fn(F8E4M3_TO_FLOAT(x))))
 UNARY_OP(__nv_fp8_e4m3, urelu_fp8_e4m3, __nv_fp8_e4m3(relu_fwd(F8E4M3_TO_FLOAT(x))))
 UNARY_OP1(__nv_fp8_e4m3, uelu_fp8_e4m3, __nv_fp8_e4m3(elu_fwd(F8E4M3_TO_FLOAT(x), F8E4M3_TO_FLOAT(param))))
 UNARY_OP(__nv_fp8_e4m3, usilu_fp8_e4m3, __nv_fp8_e4m3(silu_fwd(F8E4M3_TO_FLOAT(x))))
@@ -254,6 +264,7 @@ UNARY_OP(__half, usqr_f16, x*x)
 UNARY_OP(__half, usqrt_f16, sqrtg(x))
 UNARY_OP(__half, ugelu_f16, gelu_fwd(x))
 UNARY_OP(__half, ugelu_erf_f16, gelu_erf_fwd(x))
+UNARY_OP(__half, ugelu_erf_bwd_f16, gelu_erf_bwd_fn(x))
 UNARY_OP(__half, urelu_f16, relu_fwd(x))
 UNARY_OP1(__half, uelu_f16, elu_fwd(x, param))
 UNARY_OP(__half, usilu_f16, silu_fwd(x))
@@ -301,6 +312,8 @@ UNARY_OP(float, ugelu_f32, gelu_fwd(x))
 UNARY_OP(double, ugelu_f64, gelu_fwd(x))
 UNARY_OP(float, ugelu_erf_f32, gelu_erf_fwd(x))
 UNARY_OP(double, ugelu_erf_f64, gelu_erf_fwd(x))
+UNARY_OP(float, ugelu_erf_bwd_f32, gelu_erf_bwd_fn(x))
+UNARY_OP(double, ugelu_erf_bwd_f64, gelu_erf_bwd_fn(x))
 UNARY_OP(float, urelu_f32, relu_fwd(x))
 UNARY_OP(double, urelu_f64, relu_fwd(x))
 UNARY_OP1(float, uelu_f32, elu_fwd(x, param))
