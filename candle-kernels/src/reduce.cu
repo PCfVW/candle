@@ -675,11 +675,124 @@ fast_argmax(const size_t src_numel, const size_t el_to_sum_per_block,
     softmax<TYPENAME, ACC_TYPENAME>(src, dst, n_cols);                         \
   }                                                                            \
 
+
+// Backward of layernorm with respect to its INPUT, following ATen's
+// layer_norm_grad_input_kernel structure (aten/src/ATen/native/cuda/
+// layer_norm_kernel.cu): two block reductions -- stats_x1 = sum(g) and
+// stats_x2 = sum(g * x_hat) with g = dy * gamma -- then one elementwise pass
+// computing dx = (g - s1/N - x_hat * s2/N) * rstd. ATen consumes the mean and
+// rstd SAVED by its multi-output forward; candle's forward has a single
+// output, so they are recomputed here with the same Welford-free two-moment
+// pass the forward uses. dgamma/dbeta reduce over ROWS, a different memory
+// pattern (ATen ships a separate GammaBetaBackwardCUDAKernel), and stay
+// composed at the call site.
+template <typename T>
+__device__ void layernorm_bwd_dx(const T * x, const T * alpha, const T * dy, T * dst, const int ncols, const int block_size, const float eps) {
+    const int row = blockIdx.x*blockDim.y + threadIdx.y;
+    const int tid = threadIdx.x;
+
+    __shared__ float2 s_sum[32];
+    int warp_id = threadIdx.x / WARP_SIZE;
+    int lane_id = threadIdx.x % WARP_SIZE;
+
+    float2 mean_var = make_float2(0.f, 0.f);
+    for (int col = tid; col < ncols; col += block_size) {
+        const float xi = x[row*ncols + col];
+        mean_var.x += xi;
+        mean_var.y += xi * xi;
+    }
+    mean_var = warp_reduce_sum(mean_var);
+    if (block_size > WARP_SIZE) {
+        if (lane_id == 0) {
+            s_sum[warp_id] = mean_var;
+        }
+        __syncthreads();
+        mean_var = s_sum[lane_id];
+        mean_var = warp_reduce_sum(mean_var);
+    }
+    const float mean = mean_var.x / ncols;
+    const float var = mean_var.y / ncols - mean * mean;
+    const float inv_std = rsqrtf(var + eps);
+
+    float2 s = make_float2(0.f, 0.f);
+    for (int col = tid; col < ncols; col += block_size) {
+        const float a = alpha == nullptr ? 1.f : static_cast<float>(alpha[col]);
+        const float g = static_cast<float>(dy[row*ncols + col]) * a;
+        const float xhat = (static_cast<float>(x[row*ncols + col]) - mean) * inv_std;
+        s.x += g;
+        s.y += g * xhat;
+    }
+    s = warp_reduce_sum(s);
+    if (block_size > WARP_SIZE) {
+        __syncthreads();
+        if (lane_id == 0) {
+            s_sum[warp_id] = s;
+        }
+        __syncthreads();
+        s = s_sum[lane_id];
+        s = warp_reduce_sum(s);
+    }
+    const float k1 = s.x / ncols;
+    const float k2 = s.y / ncols;
+
+    for (int col = tid; col < ncols; col += block_size) {
+        const float a = alpha == nullptr ? 1.f : static_cast<float>(alpha[col]);
+        const float g = static_cast<float>(dy[row*ncols + col]) * a;
+        const float xhat = (static_cast<float>(x[row*ncols + col]) - mean) * inv_std;
+        dst[row*ncols + col] = static_cast<T>((g - k1 - xhat * k2) * inv_std);
+    }
+}
+
+// Backward of softmax over the last dimension: dx = y * (dy - sum(dy * y)),
+// PyTorch's _softmax_backward_data. One row reduction and one elementwise
+// pass, in one launch; only the saved OUTPUT y is needed.
+template <typename T>
+__device__ void softmax_bwd_dx(const T * y, const T * dy, T * dst, const int ncols, const int block_size) {
+    const int row = blockIdx.x*blockDim.y + threadIdx.y;
+    const int tid = threadIdx.x;
+
+    float acc = 0.f;
+    for (int col = tid; col < ncols; col += block_size) {
+        acc += static_cast<float>(y[row*ncols + col]) * static_cast<float>(dy[row*ncols + col]);
+    }
+    acc = warp_reduce_sum(acc);
+    if (block_size > WARP_SIZE) {
+        __shared__ float s_sumf[32];
+        int warp_id = threadIdx.x / WARP_SIZE;
+        int lane_id = threadIdx.x % WARP_SIZE;
+        if (lane_id == 0) {
+            s_sumf[warp_id] = acc;
+        }
+        __syncthreads();
+        acc = s_sumf[lane_id];
+        acc = warp_reduce_sum(acc);
+    }
+
+    for (int col = tid; col < ncols; col += block_size) {
+        const float yi = y[row*ncols + col];
+        dst[row*ncols + col] = static_cast<T>(yi * (static_cast<float>(dy[row*ncols + col]) - acc));
+    }
+}
+
 #define RMSNORM_OP(TYPENAME, FN_NAME) \
   extern "C" __global__ void FN_NAME(                                          \
       const TYPENAME *src, TYPENAME *dst, const TYPENAME *alpha,               \
       const int n_cols, const int block_size, const float eps) {               \
     rmsnorm<TYPENAME>(src, dst, alpha, n_cols, block_size, eps);               \
+  }                                                                            \
+
+#define LAYERNORM_BWD_DX_OP(TYPENAME, FN_NAME) \
+  extern "C" __global__ void FN_NAME(                                          \
+      const TYPENAME *src, const TYPENAME *alpha, const TYPENAME *dy,          \
+      TYPENAME *dst, const int n_cols, const int block_size, const float eps) { \
+    layernorm_bwd_dx<TYPENAME>(src, alpha, dy, dst, n_cols, block_size, eps);  \
+  }                                                                            \
+
+#define SOFTMAX_BWD_OP(TYPENAME, FN_NAME) \
+  extern "C" __global__ void FN_NAME(                                          \
+      const TYPENAME *y, const TYPENAME *dy, TYPENAME *dst,                    \
+      const int n_cols, const int block_size) {                                \
+    softmax_bwd_dx<TYPENAME>(y, dy, dst, n_cols, block_size);                  \
   }                                                                            \
 
 #define LAYERNORM_OP(TYPENAME, FN_NAME) \
@@ -919,6 +1032,10 @@ RMSNORM_OP(float, rmsnorm_f32)
 RMSNORM_OP(double, rmsnorm_f64)
 LAYERNORM_OP(float, layernorm_f32)
 LAYERNORM_OP(double, layernorm_f64)
+LAYERNORM_BWD_DX_OP(float, layernorm_bwd_dx_f32)
+LAYERNORM_BWD_DX_OP(double, layernorm_bwd_dx_f64)
+SOFTMAX_BWD_OP(float, softmax_bwd_dx_f32)
+SOFTMAX_BWD_OP(double, softmax_bwd_dx_f64)
 ROPE_OP(float, rope_f32, rope_i_f32, rope_thd_f32)
 ROPE_OP(double, rope_f64, rope_i_f64, rope_thd_f64)
 
