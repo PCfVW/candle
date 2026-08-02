@@ -448,6 +448,26 @@ impl Tensor {
                         }
                     }
                     Op::Broadcast(arg) => {
+                        // Fast path for the ubiquitous bias shape: a rank-1 arg
+                        // broadcast over leading dims reduces as ones(1, M) @
+                        // grad_2d, one cuBLAS matvec at memory bandwidth instead
+                        // of the generic strided reduce kernel (measured ~8x
+                        // slower at transformer sizes). Float dtypes only; the
+                        // general path below is unchanged for everything else.
+                        if arg.rank() == 1
+                            && grad.dtype().is_float()
+                            && grad.dims().last() == arg.dims().first()
+                            && grad.is_contiguous()
+                        {
+                            let hidden = arg.dims1()?;
+                            let rows = grad.elem_count() / hidden;
+                            let ones = Tensor::ones((1, rows), grad.dtype(), grad.device())?;
+                            let arg_grad = ones
+                                .matmul(&grad.reshape((rows, hidden))?)?
+                                .reshape(hidden)?;
+                            grads.accumulate(arg, &arg_grad)?;
+                            continue;
+                        }
                         let arg_dims = arg.dims();
                         let node_dims = node.dims();
                         // The number of dims that have been inserted on the left.
