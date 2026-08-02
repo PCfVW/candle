@@ -442,6 +442,309 @@ pub fn softmax_last_dim(xs: &Tensor) -> Result<Tensor> {
     xs.apply_op1(SoftmaxLastDim)
 }
 
+/// The layer-norm input gradient as one fused launch; see `LayerNorm::bwd`.
+///
+/// Arguments are `(x, gamma, dy)`, all contiguous and of the same float dtype;
+/// the output is `dx` with `x`'s shape. Mirrors ATen's
+/// `layer_norm_grad_input_kernel`; the mean and rstd are recomputed in-kernel
+/// because candle's single-output forward cannot save them.
+struct LayerNormBwdDx {
+    eps: f32,
+}
+
+/// The scalar reference implementation, shared by the CPU path and the tests.
+fn layernorm_bwd_dx_rows<T: candle::WithDType>(
+    x: &[T],
+    alpha: &[T],
+    dy: &[T],
+    n_cols: usize,
+    eps: f32,
+) -> Vec<T> {
+    let mut dst = vec![T::from_f64(0.0); x.len()];
+    let n = n_cols as f64;
+    for (row, chunk) in x.chunks(n_cols).enumerate() {
+        let base = row * n_cols;
+        let mut sum = 0f64;
+        let mut sum_sq = 0f64;
+        for value in chunk {
+            let v = value.to_f64();
+            sum += v;
+            sum_sq += v * v;
+        }
+        let mean = sum / n;
+        let var = sum_sq / n - mean * mean;
+        let inv_std = 1.0 / (var + f64::from(eps)).sqrt();
+        let mut s1 = 0f64;
+        let mut s2 = 0f64;
+        for col in 0..n_cols {
+            let a = alpha[col].to_f64();
+            let g = dy[base + col].to_f64() * a;
+            let xhat = (x[base + col].to_f64() - mean) * inv_std;
+            s1 += g;
+            s2 += g * xhat;
+        }
+        let (k1, k2) = (s1 / n, s2 / n);
+        for col in 0..n_cols {
+            let a = alpha[col].to_f64();
+            let g = dy[base + col].to_f64() * a;
+            let xhat = (x[base + col].to_f64() - mean) * inv_std;
+            dst[base + col] = T::from_f64((g - k1 - xhat * k2) * inv_std);
+        }
+    }
+    dst
+}
+
+impl candle::CustomOp3 for LayerNormBwdDx {
+    fn name(&self) -> &'static str {
+        "layer-norm-bwd-dx"
+    }
+
+    fn cpu_fwd(
+        &self,
+        s1: &CpuStorage,
+        l1: &Layout,
+        s2: &CpuStorage,
+        l2: &Layout,
+        s3: &CpuStorage,
+        l3: &Layout,
+    ) -> Result<(CpuStorage, Shape)> {
+        fn contiguous<'a, T>(storage: &'a [T], layout: &Layout) -> Result<&'a [T]> {
+            match layout.contiguous_offsets() {
+                None => candle::bail!("layer-norm-bwd-dx expects contiguous inputs"),
+                Some((o1, o2)) => Ok(&storage[o1..o2]),
+            }
+        }
+        let n_cols = l1.shape().dims().last().copied().unwrap_or(1);
+        match (s1, s2, s3) {
+            (CpuStorage::F32(x), CpuStorage::F32(alpha), CpuStorage::F32(dy)) => {
+                let dst = layernorm_bwd_dx_rows(
+                    contiguous(x, l1)?,
+                    contiguous(alpha, l2)?,
+                    contiguous(dy, l3)?,
+                    n_cols,
+                    self.eps,
+                );
+                Ok((CpuStorage::F32(dst), l1.shape().clone()))
+            }
+            (CpuStorage::F64(x), CpuStorage::F64(alpha), CpuStorage::F64(dy)) => {
+                let dst = layernorm_bwd_dx_rows(
+                    contiguous(x, l1)?,
+                    contiguous(alpha, l2)?,
+                    contiguous(dy, l3)?,
+                    n_cols,
+                    self.eps,
+                );
+                Ok((CpuStorage::F64(dst), l1.shape().clone()))
+            }
+            _ => candle::bail!("layer-norm-bwd-dx expects f32 or f64 inputs of one dtype"),
+        }
+    }
+
+    #[cfg(feature = "cuda")]
+    fn cuda_fwd(
+        &self,
+        s1: &candle::CudaStorage,
+        l1: &Layout,
+        s2: &candle::CudaStorage,
+        l2: &Layout,
+        s3: &candle::CudaStorage,
+        l3: &Layout,
+    ) -> Result<(candle::CudaStorage, Shape)> {
+        use candle::cuda_backend::cudarc::driver::{
+            CudaSlice, DeviceRepr, LaunchConfig, PushKernelArg,
+        };
+        use candle::cuda_backend::{kernel_name, kernels, Map3, WrapErr};
+        use candle::{CudaDevice, WithDType};
+
+        struct S {
+            eps: f32,
+        }
+        impl Map3 for S {
+            fn f<T: DeviceRepr + WithDType>(
+                &self,
+                x: &CudaSlice<T>,
+                x_layout: &Layout,
+                alpha: &CudaSlice<T>,
+                alpha_layout: &Layout,
+                dy: &CudaSlice<T>,
+                dy_layout: &Layout,
+                dev: &CudaDevice,
+            ) -> Result<CudaSlice<T>> {
+                let x = match x_layout.contiguous_offsets() {
+                    None => candle::bail!("input has to be contiguous"),
+                    Some((o1, o2)) => x.slice(o1..o2),
+                };
+                let alpha = match alpha_layout.contiguous_offsets() {
+                    None => candle::bail!("alpha has to be contiguous"),
+                    Some((o1, o2)) => alpha.slice(o1..o2),
+                };
+                let dy = match dy_layout.contiguous_offsets() {
+                    None => candle::bail!("dy has to be contiguous"),
+                    Some((o1, o2)) => dy.slice(o1..o2),
+                };
+                let el = x_layout.shape().elem_count();
+                let dims = x_layout.shape().dims();
+                let dim_m1 = dims[dims.len() - 1];
+                let (n_rows, n_cols) = (el / dim_m1, dim_m1);
+
+                let block_size = if n_cols < 1024 { 32 } else { 1024 };
+                let cfg = LaunchConfig {
+                    grid_dim: (n_rows as u32, 1, 1),
+                    block_dim: (block_size, 1, 1),
+                    shared_mem_bytes: 0,
+                };
+                let func =
+                    dev.get_or_load_func(&kernel_name::<T>("layernorm_bwd_dx"), &kernels::REDUCE)?;
+                // SAFETY: Set later by running the kernel.
+                let dst = unsafe { dev.alloc::<T>(el)? };
+                let mut builder = func.builder();
+                builder.arg(&x);
+                builder.arg(&alpha);
+                builder.arg(&dy);
+                builder.arg(&dst);
+                candle::builder_arg!(builder, n_cols as i32, block_size as i32, self.eps);
+                // SAFETY: ffi.
+                unsafe { builder.launch(cfg) }.w()?;
+                Ok(dst)
+            }
+        }
+
+        use candle::backend::BackendStorage;
+        let dev = s1.device();
+        let slice = S { eps: self.eps }.map(&s1.slice, l1, &s2.slice, l2, &s3.slice, l3, dev)?;
+        let dst = candle::cuda_backend::CudaStorage {
+            slice,
+            device: dev.clone(),
+        };
+        Ok((dst, l1.shape().clone()))
+    }
+}
+
+/// The softmax input gradient as one fused launch; see `SoftmaxLastDim::bwd_impl`.
+///
+/// Arguments are `(y, dy)` with `y` the SAVED forward output; the output is
+/// `dx = y * (dy - sum(dy * y))`, PyTorch's `_softmax_backward_data`.
+struct SoftmaxBwdDx;
+
+/// The scalar reference implementation, shared by the CPU path and the tests.
+fn softmax_bwd_dx_rows<T: candle::WithDType>(y: &[T], dy: &[T], n_cols: usize) -> Vec<T> {
+    let mut dst = vec![T::from_f64(0.0); y.len()];
+    for row in 0..y.len() / n_cols {
+        let base = row * n_cols;
+        let mut acc = 0f64;
+        for col in 0..n_cols {
+            acc += y[base + col].to_f64() * dy[base + col].to_f64();
+        }
+        for col in 0..n_cols {
+            let yi = y[base + col].to_f64();
+            let di = dy[base + col].to_f64();
+            dst[base + col] = T::from_f64(yi * (di - acc));
+        }
+    }
+    dst
+}
+
+impl candle::CustomOp2 for SoftmaxBwdDx {
+    fn name(&self) -> &'static str {
+        "softmax-bwd-dx"
+    }
+
+    fn cpu_fwd(
+        &self,
+        s1: &CpuStorage,
+        l1: &Layout,
+        s2: &CpuStorage,
+        l2: &Layout,
+    ) -> Result<(CpuStorage, Shape)> {
+        fn contiguous<'a, T>(storage: &'a [T], layout: &Layout) -> Result<&'a [T]> {
+            match layout.contiguous_offsets() {
+                None => candle::bail!("softmax-bwd-dx expects contiguous inputs"),
+                Some((o1, o2)) => Ok(&storage[o1..o2]),
+            }
+        }
+        let n_cols = l1.shape().dims().last().copied().unwrap_or(1);
+        match (s1, s2) {
+            (CpuStorage::F32(y), CpuStorage::F32(dy)) => {
+                let dst = softmax_bwd_dx_rows(contiguous(y, l1)?, contiguous(dy, l2)?, n_cols);
+                Ok((CpuStorage::F32(dst), l1.shape().clone()))
+            }
+            (CpuStorage::F64(y), CpuStorage::F64(dy)) => {
+                let dst = softmax_bwd_dx_rows(contiguous(y, l1)?, contiguous(dy, l2)?, n_cols);
+                Ok((CpuStorage::F64(dst), l1.shape().clone()))
+            }
+            _ => candle::bail!("softmax-bwd-dx expects f32 or f64 inputs of one dtype"),
+        }
+    }
+
+    #[cfg(feature = "cuda")]
+    fn cuda_fwd(
+        &self,
+        s1: &candle::CudaStorage,
+        l1: &Layout,
+        s2: &candle::CudaStorage,
+        l2: &Layout,
+    ) -> Result<(candle::CudaStorage, Shape)> {
+        use candle::cuda_backend::cudarc::driver::{
+            CudaSlice, DeviceRepr, LaunchConfig, PushKernelArg,
+        };
+        use candle::cuda_backend::{kernel_name, kernels, Map2, WrapErr};
+        use candle::{CudaDevice, WithDType};
+
+        struct S;
+        impl Map2 for S {
+            fn f<T: DeviceRepr + WithDType>(
+                &self,
+                y: &CudaSlice<T>,
+                y_layout: &Layout,
+                dy: &CudaSlice<T>,
+                dy_layout: &Layout,
+                dev: &CudaDevice,
+            ) -> Result<CudaSlice<T>> {
+                let y = match y_layout.contiguous_offsets() {
+                    None => candle::bail!("input has to be contiguous"),
+                    Some((o1, o2)) => y.slice(o1..o2),
+                };
+                let dy = match dy_layout.contiguous_offsets() {
+                    None => candle::bail!("dy has to be contiguous"),
+                    Some((o1, o2)) => dy.slice(o1..o2),
+                };
+                let el = y_layout.shape().elem_count();
+                let dims = y_layout.shape().dims();
+                let dim_m1 = dims[dims.len() - 1];
+                let (n_rows, n_cols) = (el / dim_m1, dim_m1);
+
+                let block_size = if n_cols < 1024 { 32 } else { 1024 };
+                let cfg = LaunchConfig {
+                    grid_dim: (n_rows as u32, 1, 1),
+                    block_dim: (block_size, 1, 1),
+                    shared_mem_bytes: 0,
+                };
+                let func =
+                    dev.get_or_load_func(&kernel_name::<T>("softmax_bwd_dx"), &kernels::REDUCE)?;
+                // SAFETY: Set later by running the kernel.
+                let dst = unsafe { dev.alloc::<T>(el)? };
+                let mut builder = func.builder();
+                builder.arg(&y);
+                builder.arg(&dy);
+                builder.arg(&dst);
+                candle::builder_arg!(builder, n_cols as i32, block_size as i32);
+                // SAFETY: ffi.
+                unsafe { builder.launch(cfg) }.w()?;
+                Ok(dst)
+            }
+        }
+
+        use candle::backend::BackendStorage;
+        let dev = s1.device();
+        let slice = S.map(&s1.slice, l1, &s2.slice, l2, dev)?;
+        let dst = candle::cuda_backend::CudaStorage {
+            slice,
+            device: dev.clone(),
+        };
+        Ok((dst, l1.shape().clone()))
+    }
+}
+
 impl SoftmaxLastDim {
     /// The softmax jacobian-vector product, `dx = y * (dy - sum_h(dy * y))` — the formula of
     /// PyTorch's `_softmax_backward_data` reference decomposition. Only the saved output `y` is
@@ -453,11 +756,9 @@ impl SoftmaxLastDim {
             candle::DType::F16 | candle::DType::BF16 => candle::DType::F32,
             d => d,
         };
-        let y = res.to_dtype(internal)?;
-        let dy = grad_res.to_dtype(internal)?;
-        let t = (&dy * &y)?;
-        let s = t.sum_keepdim(D::Minus1)?;
-        (t - y.broadcast_mul(&s)?)?.to_dtype(x_dtype)
+        let y = res.to_dtype(internal)?.contiguous()?;
+        let dy = grad_res.to_dtype(internal)?.contiguous()?;
+        y.apply_op2_no_bwd(&dy, &SoftmaxBwdDx)?.to_dtype(x_dtype)
     }
 }
 
@@ -746,17 +1047,21 @@ impl candle::CustomOp3 for LayerNorm {
         let dy = grad_res.to_dtype(internal)?;
         let gamma = arg2.to_dtype(internal)?;
 
+        let x = x.contiguous()?;
+        let dy = dy.contiguous()?;
+        let dx = x
+            .apply_op3_no_bwd(&gamma, &dy, &LayerNormBwdDx { eps: self.eps })?
+            .to_dtype(x_dtype)?;
+
+        // dgamma/dbeta reduce over ROWS -- a different memory pattern (ATen ships
+        // a separate GammaBetaBackwardCUDAKernel); two column reductions over
+        // (M, H) are cheap and stay composed. x_hat is recomputed for dgamma
+        // once, not thirteen times.
         let mu = (x.sum_keepdim(D::Minus1)? / n)?;
         let xc = x.broadcast_sub(&mu)?;
         let var = (xc.sqr()?.sum_keepdim(D::Minus1)? / n)?;
         let rstd = (var + self.eps as f64)?.sqrt()?.recip()?;
         let x_hat = xc.broadcast_mul(&rstd)?;
-
-        let g = dy.broadcast_mul(&gamma)?;
-        let sum_g = g.sum_keepdim(D::Minus1)?;
-        let sum_gx = (&g * &x_hat)?.sum_keepdim(D::Minus1)?;
-        let inner = ((&g * n)?.broadcast_sub(&sum_g)? - x_hat.broadcast_mul(&sum_gx)?)?;
-        let dx = inner.broadcast_mul(&(rstd / n)?)?.to_dtype(x_dtype)?;
 
         let d_gamma = (&dy * &x_hat)?
             .reshape(((), hidden))?
