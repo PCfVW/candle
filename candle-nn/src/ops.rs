@@ -1329,6 +1329,282 @@ pub fn layer_norm(xs: &Tensor, alpha: &Tensor, beta: &Tensor, eps: f32) -> Resul
     xs.apply_op3(alpha, beta, LayerNorm { eps })
 }
 
+/// The linear layer with its bias fused into the matmul, `y = x @ w^T + b`.
+///
+/// On cuda with f32 tensors the forward is a single `cublasLtMatmul` carrying the bias in a
+/// `CUBLASLT_EPILOGUE_BIAS` epilogue, the same fusion ATen's `addmm` uses for `nn.Linear`
+/// (`useLtInterface` in `Blas.cpp`). Everywhere else a scalar reference implementation runs, so
+/// the op stays testable on cpu; performance-sensitive cpu callers should keep the composed
+/// `matmul` + `broadcast_add` form.
+struct LinearB;
+
+/// The scalar reference implementation, shared by the CPU path and the tests. `x` is `(m, k)`
+/// row-major, `w` is `(n, k)` — the `(out, in)` layout `Linear` stores — and `b` has `n`
+/// elements.
+fn linear_b_rows<T: candle::WithDType>(
+    x: &[T],
+    w: &[T],
+    b: &[T],
+    m: usize,
+    n: usize,
+    k: usize,
+) -> Vec<T> {
+    let mut dst = vec![T::from_f64(0.0); m * n];
+    for row in 0..m {
+        for col in 0..n {
+            let mut acc = b[col].to_f64();
+            for i in 0..k {
+                acc += x[row * k + i].to_f64() * w[col * k + i].to_f64();
+            }
+            dst[row * n + col] = T::from_f64(acc);
+        }
+    }
+    dst
+}
+
+/// The per-stream `cublasLt` handles behind [`linear_with_bias`], created lazily. Each handle
+/// owns its workspace buffer and launches on the stream it was created with, so the cache key is
+/// the raw stream pointer: same device object, same handle.
+#[cfg(feature = "cuda")]
+mod cublaslt {
+    use candle::cuda_backend::cudarc::cublaslt::{
+        sys, CudaBlasLT, Matmul, MatmulShared, Workspace,
+    };
+    use candle::cuda_backend::cudarc::driver::CudaStream;
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex, OnceLock};
+
+    /// A `CudaBlasLT` pinned to strict `CUBLAS_COMPUTE_32F`. cudarc's own `Matmul<f32>` impl
+    /// picks `CUBLAS_COMPUTE_32F_FAST_TF32`, which is exactly the fp32 numerics drift PyTorch
+    /// keeps behind the default-off `allow_tf32` switch (`gemm_and_bias` in ATen's
+    /// `CUDABlas.cpp`), so it must not be the default here either.
+    pub(super) struct BlasLtF32(CudaBlasLT);
+
+    impl MatmulShared for BlasLtF32 {
+        fn handle(&self) -> &sys::cublasLtHandle_t {
+            self.0.handle()
+        }
+
+        fn workspace(&self) -> &Workspace {
+            self.0.workspace()
+        }
+
+        fn stream(&self) -> &Arc<CudaStream> {
+            self.0.stream()
+        }
+    }
+
+    impl Matmul<f32> for BlasLtF32 {
+        fn matrix_type() -> sys::cudaDataType {
+            sys::cudaDataType_t::CUDA_R_32F
+        }
+
+        fn compute_type() -> sys::cublasComputeType_t {
+            sys::cublasComputeType_t::CUBLAS_COMPUTE_32F
+        }
+    }
+
+    pub(super) fn handle(dev: &candle::CudaDevice) -> candle::Result<Arc<BlasLtF32>> {
+        static HANDLES: OnceLock<Mutex<HashMap<usize, Arc<BlasLtF32>>>> = OnceLock::new();
+        let stream = dev.cuda_stream();
+        let key = stream.cu_stream() as usize;
+        let mut handles = HANDLES
+            .get_or_init(Mutex::default)
+            .lock()
+            .expect("cublaslt handle cache poisoned");
+        if let Some(handle) = handles.get(&key) {
+            return Ok(handle.clone());
+        }
+        let handle = CudaBlasLT::new(stream)
+            .map_err(|err| candle::Error::Msg(format!("cublaslt handle creation: {err:?}")))?;
+        let handle = Arc::new(BlasLtF32(handle));
+        handles.insert(key, handle.clone());
+        Ok(handle)
+    }
+}
+
+impl candle::CustomOp3 for LinearB {
+    fn name(&self) -> &'static str {
+        "linear-b"
+    }
+
+    fn cpu_fwd(
+        &self,
+        s1: &CpuStorage,
+        l1: &Layout,
+        s2: &CpuStorage,
+        l2: &Layout,
+        s3: &CpuStorage,
+        l3: &Layout,
+    ) -> Result<(CpuStorage, Shape)> {
+        fn contiguous<'a, T>(storage: &'a [T], layout: &Layout) -> Result<&'a [T]> {
+            match layout.contiguous_offsets() {
+                None => candle::bail!("linear-b expects contiguous inputs"),
+                Some((o1, o2)) => Ok(&storage[o1..o2]),
+            }
+        }
+        let (m, k) = l1.shape().dims2()?;
+        let (n, k_w) = l2.shape().dims2()?;
+        if k_w != k || l3.shape().dims1()? != n {
+            candle::bail!(
+                "shape mismatch in linear-b x: {:?} w: {:?} b: {:?}",
+                l1.shape(),
+                l2.shape(),
+                l3.shape()
+            )
+        }
+        match (s1, s2, s3) {
+            (CpuStorage::F32(x), CpuStorage::F32(w), CpuStorage::F32(b)) => {
+                let dst = linear_b_rows(
+                    contiguous(x, l1)?,
+                    contiguous(w, l2)?,
+                    contiguous(b, l3)?,
+                    m,
+                    n,
+                    k,
+                );
+                Ok((CpuStorage::F32(dst), (m, n).into()))
+            }
+            (CpuStorage::F64(x), CpuStorage::F64(w), CpuStorage::F64(b)) => {
+                let dst = linear_b_rows(
+                    contiguous(x, l1)?,
+                    contiguous(w, l2)?,
+                    contiguous(b, l3)?,
+                    m,
+                    n,
+                    k,
+                );
+                Ok((CpuStorage::F64(dst), (m, n).into()))
+            }
+            _ => candle::bail!("linear-b expects f32 or f64 inputs of one dtype"),
+        }
+    }
+
+    #[cfg(feature = "cuda")]
+    fn cuda_fwd(
+        &self,
+        s1: &candle::CudaStorage,
+        l1: &Layout,
+        s2: &candle::CudaStorage,
+        l2: &Layout,
+        s3: &candle::CudaStorage,
+        l3: &Layout,
+    ) -> Result<(candle::CudaStorage, Shape)> {
+        use candle::backend::BackendStorage;
+        use candle::cuda_backend::cudarc::cublaslt::{Matmul, MatmulConfig};
+
+        let (m, k) = l1.shape().dims2()?;
+        let (n, k_w) = l2.shape().dims2()?;
+        if k_w != k || l3.shape().dims1()? != n {
+            candle::bail!(
+                "shape mismatch in linear-b x: {:?} w: {:?} b: {:?}",
+                l1.shape(),
+                l2.shape(),
+                l3.shape()
+            )
+        }
+        fn view<'a>(
+            slice: &'a candle::cuda_backend::cudarc::driver::CudaSlice<f32>,
+            layout: &Layout,
+        ) -> Result<candle::cuda_backend::cudarc::driver::CudaView<'a, f32>> {
+            match layout.contiguous_offsets() {
+                None => candle::bail!("linear-b expects contiguous inputs"),
+                Some((o1, o2)) => Ok(slice.slice(o1..o2)),
+            }
+        }
+        let x = view(s1.as_cuda_slice::<f32>()?, l1)?;
+        let w = view(s2.as_cuda_slice::<f32>()?, l2)?;
+        let b = view(s3.as_cuda_slice::<f32>()?, l3)?;
+
+        let dev = s1.device();
+        let blaslt = cublaslt::handle(dev)?;
+        // SAFETY: fully written by the matmul below.
+        let mut y = unsafe { dev.alloc::<f32>(m * n)? };
+        // cublasLt is column-major: the row-major `y = x @ w^T` is the column-major
+        // `y^T = w @ x^T`, with `w`'s row-major `(n, k)` buffer read as the `(k, n)` matrix it
+        // transposes and `x`'s as `x^T` directly. The bias vector spans the `m_lt = n` rows of
+        // the column-major output, one entry per output feature.
+        let cfg = MatmulConfig {
+            transa: true,
+            transb: false,
+            transc: false,
+            m: n as u64,
+            n: m as u64,
+            k: k as u64,
+            alpha: 1.0,
+            lda: k as i64,
+            ldb: k as i64,
+            beta: 0.0,
+            ldc: n as i64,
+            stride_a: None,
+            stride_b: None,
+            stride_c: None,
+            stride_bias: None,
+            batch_size: None,
+        };
+        // SAFETY: ffi; pointers and leading dimensions all derive from the shapes checked above.
+        unsafe { blaslt.matmul(cfg, &w, &x, &mut y, Some(&b), None) }
+            .map_err(|err| candle::Error::Msg(format!("linear-b cublaslt matmul: {err:?}")))?;
+        let dst = candle::CudaStorage::wrap_cuda_slice(y, dev.clone());
+        Ok((dst, (m, n).into()))
+    }
+
+    fn bwd(
+        &self,
+        x: &Tensor,
+        w: &Tensor,
+        b: &Tensor,
+        _res: &Tensor,
+        grad_res: &Tensor,
+    ) -> Result<(Option<Tensor>, Option<Tensor>, Option<Tensor>)> {
+        // The textbook decomposition: dx = dy @ w, dw = dy^T @ x, db = colsum(dy). The column
+        // sum runs as a `(1, m) @ dy` matvec so it stays a single gemm launch on cuda.
+        let dy = grad_res.contiguous()?;
+        let (m, _n) = dy.dims2()?;
+        let dx = dy.matmul(w)?;
+        let dw = dy.t()?.matmul(x)?;
+        let ones = Tensor::ones((1, m), dy.dtype(), dy.device())?;
+        let db = ones.matmul(&dy)?.reshape(b.shape())?;
+        Ok((Some(dx), Some(dw), Some(db)))
+    }
+}
+
+/// The fused linear layer with bias, `y = x @ w^T + b`, with the bias applied inside the matmul
+/// kernel rather than as a separate broadcast add.
+///
+/// `w` is `(out, in)` and `b` is `(out,)` — the `Linear` layout. Inputs of rank above 2 are
+/// flattened to `(rows, in)` and the leading dimensions restored on the output.
+///
+/// ```rust
+/// use candle::{Tensor, Device::Cpu};
+/// # fn main() -> candle::Result<()> {
+/// let x = Tensor::new(&[[10f32, 100.]], &Cpu)?;
+/// let w = Tensor::new(&[[1f32, 2.], [3., 4.], [5., 6.]], &Cpu)?;
+/// let b = Tensor::new(&[1f32, 2., 3.], &Cpu)?;
+/// let y = candle_nn::ops::linear_with_bias(&x, &w, &b)?;
+/// assert_eq!(y.to_vec2::<f32>()?, &[[211.0, 432.0, 653.0]]);
+/// # Ok(()) }
+/// ```
+pub fn linear_with_bias(xs: &Tensor, w: &Tensor, b: &Tensor) -> Result<Tensor> {
+    let (n, k) = w.dims2()?;
+    let x_dims = xs.dims();
+    let Some((&k_x, leading)) = x_dims.split_last() else {
+        candle::bail!("linear-b expects a rank >= 1 input, got {:?}", xs.shape())
+    };
+    if k_x != k {
+        candle::bail!(
+            "shape mismatch in linear-b x: {:?} w: {:?}",
+            xs.shape(),
+            w.shape()
+        )
+    }
+    let rows = leading.iter().product::<usize>();
+    let y = xs.reshape((rows, k))?.apply_op3(w, b, LinearB)?;
+    let mut y_dims = leading.to_vec();
+    y_dims.push(n);
+    y.reshape(y_dims)
+}
+
 // https://pytorch.org/docs/stable/generated/torch.nn.PixelShuffle.html
 pub fn pixel_shuffle(xs: &Tensor, upscale_factor: usize) -> Result<Tensor> {
     let (b_size, c, h, w) = xs.dims4()?;
