@@ -2380,8 +2380,36 @@ impl BackendStorage for CudaStorage {
             }
             (CudaStorageSlice::F32(src), CudaStorageSlice::F32(dst)) => {
                 let (src, mut dst) = slice_src_and_dst(src, src_l, dst, dst_offset);
+                let run_len = dims.last().copied().unwrap_or(0);
+                let runs_fast_path = !src_l.is_contiguous()
+                    && dims.len() >= 2
+                    && src_l.stride().last() == Some(&1)
+                    && run_len >= 16;
                 if src_l.is_contiguous() {
                     dev.memcpy_dtod(&src, &mut dst)?
+                } else if runs_fast_path {
+                    // A stride-1 innermost dim makes the tensor a permutation of
+                    // contiguous runs: hoist the strided index arithmetic to once
+                    // per run instead of once per element (the generic ucopy pays
+                    // a div/mod chain per float; on transformer attention layouts
+                    // that is 64x more index math than the copy needs).
+                    let num_runs = el_count / run_len;
+                    let block = u32::try_from(run_len.min(128).next_multiple_of(32)).unwrap_or(128);
+                    let grid = u32::try_from(num_runs.min(1 << 20)).unwrap_or(1 << 20);
+                    let runs_cfg = LaunchConfig {
+                        grid_dim: (grid, 1, 1),
+                        block_dim: (block, 1, 1),
+                        shared_mem_bytes: 0,
+                    };
+                    let func = dev.get_or_load_func("ucopy_runs_f32", &kernels::UNARY)?;
+                    let mut builder = func.builder();
+                    barg!(builder, num_runs);
+                    barg!(builder, dims.len());
+                    ds.builder_arg(&mut builder);
+                    builder.arg(&src);
+                    builder.arg(&mut dst);
+                    // SAFETY: ffi.
+                    unsafe { builder.launch(runs_cfg) }.w()?;
                 } else {
                     let func = dev.get_or_load_func("ucopy_f32", &kernels::UNARY)?;
                     let mut builder = func.builder();
