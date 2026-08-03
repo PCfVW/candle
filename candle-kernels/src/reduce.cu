@@ -1104,4 +1104,47 @@ extern "C" __global__ void fast_argmax_f32(const size_t src_numel, const size_t 
 FAST_OP(double, fast_min_f64, fast_max_f64, fast_argmin_f64, fast_argmax_f64, fast_sum_f64)
 FAST_OP(uint32_t, fast_min_u32, fast_max_u32, fast_argmin_u32, fast_argmax_u32, fast_sum_u32)
 FAST_OP(int64_t, fast_min_i64, fast_max_i64, fast_argmin_i64, fast_argmax_i64, fast_sum_i64)
+
+// The multi-tensor AdamW step: every parameter of a model updated by ONE launch, the shape of
+// PyTorch's foreach/fused optimizers (ForeachFunctors.cuh walks a TensorListMetadata of raw
+// pointers; here the table lives in device memory instead of kernel arguments, trading a
+// ~30 KB h2d copy per step for not chunking the launch by argument-space).
+//
+// `table` holds `n_chunks` quintuples of u64: the param, grad, first-moment and second-moment
+// pointers (each PRE-OFFSET to the chunk's start) and the chunk's element count. One block
+// walks one chunk; blocks grid-stride over chunks.
+//
+// Every operation is written with explicitly-rounded intrinsics so the compiler cannot
+// contract mul+add into FMA: each candle tensor op in the composed update rounds to f32
+// between operations, and this kernel must be bit-identical to that sequence, not merely
+// close — the parity band downstream is 2e-7 and the optimizer feeds back into itself.
+extern "C" __global__ void adamw_mt_f32(
+    const size_t n_chunks, const unsigned long long *table,
+    const float beta1, const float one_minus_beta1,
+    const float beta2, const float one_minus_beta2,
+    const float scale_m, const float scale_v,
+    const float one_minus_lr_lambda, const float eps, const float lr) {
+  for (size_t c = blockIdx.x; c < n_chunks; c += gridDim.x) {
+    const unsigned long long *e = table + c * 5;
+    float *p = (float *)(uintptr_t)e[0];
+    const float *g = (const float *)(uintptr_t)e[1];
+    float *m = (float *)(uintptr_t)e[2];
+    float *v = (float *)(uintptr_t)e[3];
+    const size_t len = (size_t)e[4];
+    for (size_t i = threadIdx.x; i < len; i += blockDim.x) {
+      const float gi = g[i];
+      const float mi = __fadd_rn(__fmul_rn(m[i], beta1), __fmul_rn(gi, one_minus_beta1));
+      const float g2 = __fmul_rn(gi, gi);
+      const float vi = __fadd_rn(__fmul_rn(v[i], beta2), __fmul_rn(g2, one_minus_beta2));
+      const float m_hat = __fmul_rn(mi, scale_m);
+      const float v_hat = __fmul_rn(vi, scale_v);
+      const float denom = __fadd_rn(sqrtf(v_hat), eps);
+      const float adjusted = __fdiv_rn(m_hat, denom);
+      const float decayed = __fmul_rn(p[i], one_minus_lr_lambda);
+      p[i] = __fsub_rn(decayed, __fmul_rn(adjusted, lr));
+      m[i] = mi;
+      v[i] = vi;
+    }
+  }
+}
 FAST_OP(uint8_t, fast_min_u8, fast_max_u8, fast_argmin_u8, fast_argmax_u8, fast_sum_u8)
