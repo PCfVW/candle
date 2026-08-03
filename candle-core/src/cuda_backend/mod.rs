@@ -2418,11 +2418,22 @@ impl BackendStorage for CudaStorage {
                     // a div/mod chain per float; on transformer attention layouts
                     // that is 64x more index math than the copy needs).
                     let num_runs = el_count / run_len;
-                    let block = u32::try_from(run_len.min(128).next_multiple_of(32)).unwrap_or(128);
-                    let grid = u32::try_from(num_runs.min(1 << 20)).unwrap_or(1 << 20);
+                    // Lanes cover one run in float4 units; rows stack whole
+                    // runs so the block stays near 256 threads however short
+                    // the runs are. Sizing lanes on the vector width and not
+                    // on `run_len` is deliberate: an aligned run is the common
+                    // case, and the scalar fallback simply gives each lane
+                    // four elements instead of one.
+                    let lanes = run_len.div_ceil(4).clamp(1, 256).next_power_of_two();
+                    let rows = (256 / lanes).max(1);
+                    let grid = num_runs.div_ceil(rows).min(1 << 20);
                     let runs_cfg = LaunchConfig {
-                        grid_dim: (grid, 1, 1),
-                        block_dim: (block, 1, 1),
+                        grid_dim: (u32::try_from(grid).unwrap_or(1 << 20), 1, 1),
+                        block_dim: (
+                            u32::try_from(lanes).unwrap_or(64),
+                            u32::try_from(rows).unwrap_or(1),
+                            1,
+                        ),
                         shared_mem_bytes: 0,
                     };
                     let func = dev.get_or_load_func("ucopy_runs_f32", &kernels::UNARY)?;

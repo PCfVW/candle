@@ -1929,6 +1929,49 @@ test_device!(
 );
 test_device!(zero_dim, zero_dim_cpu, zero_dim_gpu, zero_dim_metal);
 
+// Making a permuted tensor contiguous copies runs of it, and on cuda the run copy takes a
+// vectorized path when both ends are 16 byte aligned. The widths below cover what that path
+// can meet: a run that is a whole number of float4s, one that leaves a scalar tail, and one
+// shorter than a single vector. The permutation puts the copy on strided runs rather than on
+// one contiguous block, and the narrow shifts the source off a vector boundary so the
+// misaligned fallback runs too.
+fn contiguous_of_permuted_runs(device: &Device) -> Result<()> {
+    for width in [64usize, 66, 3] {
+        let (batch, heads, seq) = (2usize, 3usize, 5usize);
+        let n = batch * heads * seq * width;
+        let values: Vec<f32> = (0..n).map(|i| i as f32 * 0.5 - 3.0).collect();
+        let base = Tensor::from_vec(values.clone(), (batch, heads, seq, width), device)?;
+        for permutation in [(0, 2, 1, 3), (1, 0, 2, 3)] {
+            let permuted = base.permute(permutation)?;
+            let copied = permuted.contiguous()?;
+            assert_eq!(copied.shape(), permuted.shape());
+            assert_eq!(
+                copied.flatten_all()?.to_vec1::<f32>()?,
+                permuted.flatten_all()?.to_vec1::<f32>()?,
+                "width {width}, permutation {permutation:?}"
+            );
+        }
+        // An offset source: `narrow` on the last dim moves the run start off a float4
+        // boundary whenever the offset is not a multiple of four.
+        if width > 5 {
+            let shifted = base.narrow(3, 1, width - 2)?.permute((0, 2, 1, 3))?;
+            assert_eq!(
+                shifted.contiguous()?.flatten_all()?.to_vec1::<f32>()?,
+                shifted.flatten_all()?.to_vec1::<f32>()?,
+                "width {width}, offset source"
+            );
+        }
+    }
+    Ok(())
+}
+
+test_device!(
+    contiguous_of_permuted_runs,
+    contiguous_of_permuted_runs_cpu,
+    contiguous_of_permuted_runs_gpu,
+    contiguous_of_permuted_runs_metal
+);
+
 fn tensor_send_sync(device: &Device) -> Result<()> {
     let tensor = Tensor::new(vec![1.0f32, 2.0, 3.0], device)?;
 

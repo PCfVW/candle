@@ -1147,4 +1147,27 @@ extern "C" __global__ void adamw_mt_f32(
     }
   }
 }
+
+// The multi-tensor EMA fold: every shadow parameter advanced by ONE launch.
+//
+// Same chunk-table shape as `adamw_mt_f32`, at depth two: `table` holds
+// `n_chunks` triples of u64 — the shadow and parameter pointers, PRE-OFFSET to
+// the chunk's start, and the chunk's element count.
+//
+// The rounded intrinsics are load-bearing for the same reason as in the
+// optimizer: the composed form is two scalar multiplies and an add, each of
+// which rounds to f32, so a contracted FMA here would move the trajectory.
+extern "C" __global__ void ema_mt_f32(
+    const size_t n_chunks, const unsigned long long *table,
+    const float decay, const float one_minus_decay) {
+  for (size_t c = blockIdx.x; c < n_chunks; c += gridDim.x) {
+    const unsigned long long *e = table + c * 3;
+    float *s = (float *)(uintptr_t)e[0];
+    const float *p = (const float *)(uintptr_t)e[1];
+    const size_t len = (size_t)e[2];
+    for (size_t i = threadIdx.x; i < len; i += blockDim.x) {
+      s[i] = __fadd_rn(__fmul_rn(s[i], decay), __fmul_rn(p[i], one_minus_decay));
+    }
+  }
+}
 FAST_OP(uint8_t, fast_min_u8, fast_max_u8, fast_argmin_u8, fast_argmax_u8, fast_sum_u8)
