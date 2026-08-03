@@ -3,6 +3,40 @@
 #include<stdint.h>
 #include "cuda_utils.cuh"
 
+
+// Strided copy specialized for a stride-1 innermost dimension. Such a tensor is a
+// permutation of contiguous runs of dims[num_dims-1] elements (an attention layout
+// like (b,T,h,d) -> (b,h,T,d) is the canonical case: both sides move 256-byte runs),
+// so the strided index arithmetic is hoisted to once per RUN where the generic
+// ucopy pays a div/mod chain per ELEMENT, and every access on both sides stays
+// coalesced. The host dispatches here only when the innermost stride is 1 and the
+// run is long enough to amortize the block.
+extern "C" __global__ void ucopy_runs_f32(
+    const size_t num_runs,
+    const size_t num_dims,
+    const size_t *info,
+    const float *inp,
+    float *out
+) {
+    const size_t *dims = info;
+    const size_t *strides = info + num_dims;
+    const size_t run_len = dims[num_dims - 1];
+    for (size_t r = blockIdx.x; r < num_runs; r += gridDim.x) {
+        size_t rem = r;
+        size_t off = 0;
+        for (int d = (int)num_dims - 2; d >= 0; d--) {
+            const size_t ix = rem % dims[d];
+            rem /= dims[d];
+            off += ix * strides[d];
+        }
+        const float *src = inp + off;
+        float *dst = out + r * run_len;
+        for (size_t j = threadIdx.x; j < run_len; j += blockDim.x) {
+            dst[j] = src[j];
+        }
+    }
+}
+
 #define UNARY_OP(TYPENAME, FN_NAME, FUNC) \
 extern "C" __global__ void FN_NAME( \
     const size_t numel, \
