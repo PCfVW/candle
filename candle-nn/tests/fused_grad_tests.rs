@@ -13,7 +13,9 @@ use candle::{DType, Device, Result, Tensor, Var, D};
 fn seeded(shape: (usize, usize, usize), scale: f64, dev: &Device) -> Result<Tensor> {
     let (a, b, c) = shape;
     let n = a * b * c;
-    let xs: Vec<f32> = (0..n).map(|i| ((i as f32) * 0.37 + 0.1).sin() * scale as f32).collect();
+    let xs: Vec<f32> = (0..n)
+        .map(|i| ((i as f32) * 0.37 + 0.1).sin() * scale as f32)
+        .collect();
     Tensor::from_vec(xs, shape, dev)
 }
 
@@ -93,8 +95,15 @@ fn fused_layer_norm_backward_matches_autograd() -> Result<()> {
         };
         let loss = (y * cotangent(&x0)?)?.sum_all()?;
         let grads = loss.backward()?;
-        let dx = grads.get(&v).expect("layer_norm dropped dx").flatten_all()?.to_vec1()?;
-        let dg = grads.get(&g).expect("layer_norm dropped dgamma").to_vec1()?;
+        let dx = grads
+            .get(&v)
+            .expect("layer_norm dropped dx")
+            .flatten_all()?
+            .to_vec1()?;
+        let dg = grads
+            .get(&g)
+            .expect("layer_norm dropped dgamma")
+            .to_vec1()?;
         let db = grads.get(&b).expect("layer_norm dropped dbeta").to_vec1()?;
         Ok((dx, dg, db))
     };
@@ -114,6 +123,130 @@ fn fused_layer_norm_backward_matches_autograd() -> Result<()> {
 }
 
 #[test]
+fn linear_with_bias_forward_matches_composed() -> Result<()> {
+    let dev = Device::Cpu;
+    let (m, n, k) = (3, 5, 8);
+    let x = seeded((1, m, k), 2.0, &dev)?.reshape((m, k))?;
+    let w = seeded((1, n, k), 1.0, &dev)?.reshape((n, k))?;
+    let b: Vec<f32> = (0..n).map(|i| (i as f32) * 0.3 - 0.7).collect();
+    let b = Tensor::from_vec(b, n, &dev)?;
+
+    let fused = candle_nn::ops::linear_with_bias(&x, &w, &b)?;
+    let composed = x.matmul(&w.t()?)?.broadcast_add(&b)?;
+    let (fused, composed) = (
+        fused.flatten_all()?.to_vec1::<f32>()?,
+        composed.flatten_all()?.to_vec1::<f32>()?,
+    );
+    for (i, (a, c)) in fused.iter().zip(composed.iter()).enumerate() {
+        assert!(
+            (a - c).abs() <= 1e-5,
+            "linear-b y[{i}] diverges: fused {a} vs composed {c}"
+        );
+    }
+
+    // Rank-3 inputs flatten to rows and restore their leading dimensions.
+    let x3 = seeded((2, m, k), 2.0, &dev)?;
+    let y3 = candle_nn::ops::linear_with_bias(&x3, &w, &b)?;
+    assert_eq!(y3.dims(), &[2, m, n]);
+    Ok(())
+}
+
+#[test]
+fn linear_with_bias_backward_matches_autograd() -> Result<()> {
+    let dev = Device::Cpu;
+    let (m, n, k) = (4, 5, 8);
+    let x0 = seeded((1, m, k), 2.0, &dev)?.reshape((m, k))?;
+    let w0 = seeded((1, n, k), 1.0, &dev)?.reshape((n, k))?;
+    let b0: Vec<f32> = (0..n).map(|i| (i as f32) * 0.3 - 0.7).collect();
+
+    let grads_of = |fused: bool| -> Result<(Vec<f32>, Vec<f32>, Vec<f32>)> {
+        let x = Var::from_tensor(&x0)?;
+        let w = Var::from_tensor(&w0)?;
+        let b = Var::from_tensor(&Tensor::from_vec(b0.clone(), n, &dev)?)?;
+        let y = if fused {
+            candle_nn::ops::linear_with_bias(x.as_tensor(), w.as_tensor(), b.as_tensor())?
+        } else {
+            x.matmul(&w.t()?)?.broadcast_add(b.as_tensor())?
+        };
+        let cot = cotangent(&y)?;
+        let loss = (y * cot)?.sum_all()?;
+        let grads = loss.backward()?;
+        let dx = grads
+            .get(&x)
+            .expect("linear-b dropped dx")
+            .flatten_all()?
+            .to_vec1()?;
+        let dw = grads
+            .get(&w)
+            .expect("linear-b dropped dw")
+            .flatten_all()?
+            .to_vec1()?;
+        let db = grads.get(&b).expect("linear-b dropped db").to_vec1()?;
+        Ok((dx, dw, db))
+    };
+
+    let (fx, fw, fb) = grads_of(true)?;
+    let (cx, cw, cb) = grads_of(false)?;
+    for (name, f, c) in [("dx", &fx, &cx), ("dw", &fw, &cw), ("db", &fb, &cb)] {
+        assert_eq!(f.len(), c.len());
+        for (i, (a, b)) in f.iter().zip(c.iter()).enumerate() {
+            assert!(
+                (a - b).abs() <= 1e-5,
+                "linear-b {name}[{i}] diverges: fused {a} vs autograd {b}"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// The cuda forward is the one path the cpu tests cannot reach: one cublasLt matmul with the
+/// bias in the epilogue, plus the column-major layout juggling around it. Fused output is held
+/// to the composed graph computed on the same device, and `Linear::forward` must route through
+/// it and agree too.
+#[cfg(feature = "cuda")]
+#[test]
+fn linear_with_bias_cuda_matches_composed() -> Result<()> {
+    use candle_nn::Module;
+
+    let dev = Device::new_cuda(0)?;
+    let (b_sz, m, n, k) = (2, 7, 33, 20);
+    let x = seeded((b_sz, m, k), 2.0, &dev)?;
+    let w = seeded((1, n, k), 1.0, &dev)?.reshape((n, k))?;
+    let bias: Vec<f32> = (0..n).map(|i| (i as f32) * 0.3 - 0.7).collect();
+    let bias = Tensor::from_vec(bias, n, &dev)?;
+
+    let fused = candle_nn::ops::linear_with_bias(&x, &w, &bias)?;
+    let composed = x
+        .reshape((b_sz * m, k))?
+        .matmul(&w.t()?)?
+        .broadcast_add(&bias)?
+        .reshape((b_sz, m, n))?;
+    assert_eq!(fused.dims(), composed.dims());
+    let routed = candle_nn::Linear::new(w.clone(), Some(bias.clone())).forward(&x)?;
+    let (fused, composed, routed) = (
+        fused.flatten_all()?.to_vec1::<f32>()?,
+        composed.flatten_all()?.to_vec1::<f32>()?,
+        routed.flatten_all()?.to_vec1::<f32>()?,
+    );
+    for (i, ((f, c), r)) in fused
+        .iter()
+        .zip(composed.iter())
+        .zip(routed.iter())
+        .enumerate()
+    {
+        assert!(
+            (f - c).abs() <= 1e-5,
+            "linear-b cuda y[{i}] diverges: fused {f} vs composed {c}"
+        );
+        assert!(
+            (r - f).abs() == 0.0,
+            "Linear::forward did not route through linear-b at [{i}]: {r} vs {f}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn fused_backward_exists_at_all() -> Result<()> {
     // The regression this whole change exists to prevent: apply_op*_no_bwd silently DROPS the
     // gradient — backward() returns Ok and the input never appears in the store. This is the
@@ -122,14 +255,23 @@ fn fused_backward_exists_at_all() -> Result<()> {
     let v = Var::from_tensor(&Tensor::new(&[[0.1f32, 0.2, 0.3, 0.4]], &dev)?)?;
     let y = candle_nn::ops::softmax_last_dim(v.as_tensor())?;
     let grads = y.sum_all()?.backward()?;
-    assert!(grads.get(&v).is_some(), "fused softmax records no backward op");
+    assert!(
+        grads.get(&v).is_some(),
+        "fused softmax records no backward op"
+    );
 
     let g = Var::from_tensor(&Tensor::ones(4, DType::F32, &dev)?)?;
     let b = Var::from_tensor(&Tensor::zeros(4, DType::F32, &dev)?)?;
     let y = candle_nn::ops::layer_norm(v.as_tensor(), g.as_tensor(), b.as_tensor(), 1e-5)?;
     let grads = y.sum_all()?.backward()?;
-    assert!(grads.get(&v).is_some(), "fused layer_norm records no backward op");
-    assert!(grads.get(&g).is_some(), "fused layer_norm records no dgamma");
+    assert!(
+        grads.get(&v).is_some(),
+        "fused layer_norm records no backward op"
+    );
+    assert!(
+        grads.get(&g).is_some(),
+        "fused layer_norm records no dgamma"
+    );
     assert!(grads.get(&b).is_some(), "fused layer_norm records no dbeta");
 
     // Keep the linter honest about the unused helper import.

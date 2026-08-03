@@ -41,6 +41,27 @@ impl Linear {
 
 impl super::Module for Linear {
     fn forward(&self, x: &Tensor) -> candle::Result<Tensor> {
+        // On cuda with f32 tensors the with-bias case runs as a single cublasLt matmul with the
+        // bias carried in the kernel epilogue, the fusion ATen's addmm uses for nn.Linear. The
+        // guards mirror ATen's `useLtInterface` conditions (1-d contiguous bias matching the
+        // output width, both gemm dimensions above one).
+        if let Some(bias) = &self.bias {
+            if x.device().is_cuda()
+                && x.dtype() == candle::DType::F32
+                && x.rank() >= 2
+                && x.is_contiguous()
+                && self.weight.dtype() == candle::DType::F32
+                && self.weight.rank() == 2
+                && self.weight.is_contiguous()
+                && bias.dtype() == candle::DType::F32
+                && bias.rank() == 1
+                && bias.is_contiguous()
+                && self.weight.dim(0)? > 1
+                && self.weight.dim(1)? > 1
+            {
+                return crate::ops::linear_with_bias(x, &self.weight, bias);
+            }
+        }
         // When possible, we avoid using a broadcasted matmul as it is much slower
         // than the standard matmul for the cuda and cpu backends.
         let x = match *x.dims() {
