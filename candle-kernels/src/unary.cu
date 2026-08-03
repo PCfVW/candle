@@ -21,7 +21,12 @@ extern "C" __global__ void ucopy_runs_f32(
     const size_t *dims = info;
     const size_t *strides = info + num_dims;
     const size_t run_len = dims[num_dims - 1];
-    for (size_t r = blockIdx.x; r < num_runs; r += gridDim.x) {
+    // Runs are stacked along y: a run of 64 floats is only 16 float4s, so one
+    // block per run would leave a block with 16 working lanes. Several runs
+    // per block keep it near 256 whatever the run length.
+    const size_t rows = blockDim.y;
+    for (size_t r = (size_t)blockIdx.x * rows + threadIdx.y; r < num_runs;
+         r += (size_t)gridDim.x * rows) {
         size_t rem = r;
         size_t off = 0;
         for (int d = (int)num_dims - 2; d >= 0; d--) {
@@ -31,7 +36,17 @@ extern "C" __global__ void ucopy_runs_f32(
         }
         const float *src = inp + off;
         float *dst = out + r * run_len;
-        for (size_t j = threadIdx.x; j < run_len; j += blockDim.x) {
+        // A run with BOTH ends 16-byte aligned moves four floats per
+        // instruction; misaligned runs, and every run's tail, stay scalar.
+        // This is ATen's can_vectorize_up_to policy (MemoryAccess.cuh) applied
+        // PER RUN rather than per tensor, because each run carries its own
+        // strided offset and so its own alignment.
+        const size_t quads =
+            ((((uintptr_t)src | (uintptr_t)dst) & 15) == 0) ? (run_len >> 2) : 0;
+        for (size_t j = threadIdx.x; j < quads; j += blockDim.x) {
+            reinterpret_cast<float4 *>(dst)[j] = reinterpret_cast<const float4 *>(src)[j];
+        }
+        for (size_t j = (quads << 2) + threadIdx.x; j < run_len; j += blockDim.x) {
             dst[j] = src[j];
         }
     }
