@@ -1008,9 +1008,192 @@ pub fn rms_norm(xs: &Tensor, alpha: &Tensor, eps: f32) -> Result<Tensor> {
     xs.apply_op2_no_bwd(alpha, &RmsNorm { eps })
 }
 
-#[derive(Debug, Clone)]
+/// The fused layer norm.
+///
+/// On cuda with f32 tensors the forward also writes each row's mean and rstd, and keeps them
+/// here for the backward. candle hands `bwd` the very op instance that ran the forward
+/// (`apply_op3` wraps it in the `Arc` the graph holds), so the statistics reach the backward
+/// without a second output; ATen's `native_layer_norm` returns them as extra outputs instead.
+#[derive(Debug)]
 struct LayerNorm {
     eps: f32,
+    /// `(mean, rstd)`, f32 `[rows]`, set by the cuda f32 forward; `None` elsewhere.
+    stats: std::sync::Mutex<Option<(Tensor, Tensor)>>,
+}
+
+/// The layer-norm input gradient from the row statistics the forward SAVED, as ATen's
+/// `layer_norm_grad_input_kernel_vectorized` consumes them. Arguments `(x, gamma, dy)`, f32,
+/// contiguous; cuda only (the statistics are only saved there). Bit-identical to
+/// `LayerNormBwdDx`, which recomputes the same statistics with the same reduction.
+// EXPLICIT: read by the cuda forward only; without the feature the op is never built.
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+struct LayerNormBwdDxStats {
+    mean: Tensor,
+    rstd: Tensor,
+}
+
+/// The layer-norm parameter gradients `[dgamma; dbeta]` (`[2, hidden]`) in ONE launch, from the
+/// saved row statistics: a port of ATen's `GammaBetaBackwardCUDAKernelTemplate`. Arguments
+/// `(x, dy)`, f32, contiguous; cuda only.
+// EXPLICIT: read by the cuda forward only; without the feature the op is never built.
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+struct LayerNormBwdGammaBeta {
+    mean: Tensor,
+    rstd: Tensor,
+}
+
+/// The contiguous f32 view of a cuda operand; `what` names the op in the error.
+#[cfg(feature = "cuda")]
+fn contiguous_f32<'a>(
+    s: &'a candle::CudaStorage,
+    l: &Layout,
+    what: &str,
+) -> Result<candle::cuda_backend::cudarc::driver::CudaView<'a, f32>> {
+    match l.contiguous_offsets() {
+        None => candle::bail!("{what} expects contiguous inputs"),
+        Some((o1, o2)) => Ok(s.as_cuda_slice::<f32>()?.slice(o1..o2)),
+    }
+}
+
+/// The device slice behind a saved f32 statistics tensor.
+#[cfg(feature = "cuda")]
+fn saved_stat_slice(t: &Tensor) -> Result<candle::cuda_backend::cudarc::driver::CudaSlice<f32>> {
+    let (storage, layout) = t.storage_and_layout();
+    match &*storage {
+        candle::Storage::Cuda(c) => {
+            if layout.start_offset() != 0 || !layout.is_contiguous() {
+                candle::bail!("layer-norm: saved statistics must be a fresh contiguous buffer")
+            }
+            Ok(c.as_cuda_slice::<f32>()?.clone())
+        }
+        _ => candle::bail!("layer-norm: saved statistics are not on cuda"),
+    }
+}
+
+impl candle::CustomOp3 for LayerNormBwdDxStats {
+    fn name(&self) -> &'static str {
+        "layer-norm-bwd-dx-stats"
+    }
+
+    fn cpu_fwd(
+        &self,
+        _: &CpuStorage,
+        _: &Layout,
+        _: &CpuStorage,
+        _: &Layout,
+        _: &CpuStorage,
+        _: &Layout,
+    ) -> Result<(CpuStorage, Shape)> {
+        candle::bail!("layer-norm-bwd-dx-stats runs on cuda only (statistics are saved there)")
+    }
+
+    #[cfg(feature = "cuda")]
+    fn cuda_fwd(
+        &self,
+        s1: &candle::CudaStorage,
+        l1: &Layout,
+        s2: &candle::CudaStorage,
+        l2: &Layout,
+        s3: &candle::CudaStorage,
+        l3: &Layout,
+    ) -> Result<(candle::CudaStorage, Shape)> {
+        use candle::backend::BackendStorage;
+        use candle::cuda_backend::cudarc::driver::{LaunchConfig, PushKernelArg};
+        use candle::cuda_backend::{kernels, WrapErr};
+
+        let what = "layer-norm-bwd-dx-stats";
+        let x = contiguous_f32(s1, l1, what)?;
+        let alpha = contiguous_f32(s2, l2, what)?;
+        let dy = contiguous_f32(s3, l3, what)?;
+        let (mean, rstd) = (saved_stat_slice(&self.mean)?, saved_stat_slice(&self.rstd)?);
+        let el = l1.shape().elem_count();
+        let n_cols = l1.dims()[l1.shape().rank() - 1];
+        let n_rows = el / n_cols;
+        // The block size rule of `LayerNormBwdDx` (and of the forward): same reduction order.
+        let block_size = if n_cols < 1024 { 32 } else { 1024 };
+        let cfg = LaunchConfig {
+            grid_dim: (n_rows as u32, 1, 1),
+            block_dim: (block_size, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let dev = s1.device();
+        let func = dev.get_or_load_func("layernorm_bwd_dx_stats_f32", &kernels::REDUCE)?;
+        // SAFETY: every element is written by the kernel (one block per row, all columns).
+        let dst = unsafe { dev.alloc::<f32>(el)? };
+        let mut builder = func.builder();
+        builder.arg(&x);
+        builder.arg(&alpha);
+        builder.arg(&dy);
+        builder.arg(&mean);
+        builder.arg(&rstd);
+        builder.arg(&dst);
+        candle::builder_arg!(builder, n_cols as i32, block_size as i32);
+        // SAFETY: ffi; reads x, alpha, dy (el / n_cols / el floats) and n_rows statistics.
+        unsafe { builder.launch(cfg) }.w()?;
+        Ok((
+            candle::CudaStorage::wrap_cuda_slice(dst, dev.clone()),
+            l1.shape().clone(),
+        ))
+    }
+}
+
+impl candle::CustomOp2 for LayerNormBwdGammaBeta {
+    fn name(&self) -> &'static str {
+        "layer-norm-bwd-gamma-beta"
+    }
+
+    fn cpu_fwd(
+        &self,
+        _: &CpuStorage,
+        _: &Layout,
+        _: &CpuStorage,
+        _: &Layout,
+    ) -> Result<(CpuStorage, Shape)> {
+        candle::bail!("layer-norm-bwd-gamma-beta runs on cuda only (statistics are saved there)")
+    }
+
+    #[cfg(feature = "cuda")]
+    fn cuda_fwd(
+        &self,
+        s1: &candle::CudaStorage,
+        l1: &Layout,
+        s2: &candle::CudaStorage,
+        l2: &Layout,
+    ) -> Result<(candle::CudaStorage, Shape)> {
+        use candle::backend::BackendStorage;
+        use candle::cuda_backend::cudarc::driver::{LaunchConfig, PushKernelArg};
+        use candle::cuda_backend::{kernels, WrapErr};
+
+        let what = "layer-norm-bwd-gamma-beta";
+        let (x, dy) = (contiguous_f32(s1, l1, what)?, contiguous_f32(s2, l2, what)?);
+        let (mean, rstd) = (saved_stat_slice(&self.mean)?, saved_stat_slice(&self.rstd)?);
+        let el = l1.shape().elem_count();
+        let n_cols = l1.dims()[l1.shape().rank() - 1];
+        let n_rows = el / n_cols;
+        // ATen's launch for 256 <= rows < 64K: block (32, 32), grid ceil(cols / 32).
+        let cfg = LaunchConfig {
+            grid_dim: (n_cols.div_ceil(32) as u32, 1, 1),
+            block_dim: (32, 32, 1),
+            shared_mem_bytes: 0,
+        };
+        let dev = s1.device();
+        let func = dev.get_or_load_func("layernorm_bwd_gamma_beta_f32", &kernels::REDUCE)?;
+        // SAFETY: every element is written: each column's dgamma and dbeta by its warp.
+        let dst = unsafe { dev.alloc::<f32>(2 * n_cols)? };
+        let mut builder = func.builder();
+        builder.arg(&dy);
+        builder.arg(&x);
+        builder.arg(&mean);
+        builder.arg(&rstd);
+        builder.arg(&dst);
+        candle::builder_arg!(builder, n_rows as i32, n_cols as i32);
+        // SAFETY: ffi; reads dy and x (el floats each) and n_rows statistics.
+        unsafe { builder.launch(cfg) }.w()?;
+        Ok((
+            candle::CudaStorage::wrap_cuda_slice(dst, dev.clone()),
+            Shape::from((2, n_cols)),
+        ))
+    }
 }
 
 impl candle::CustomOp3 for LayerNorm {
@@ -1036,6 +1219,30 @@ impl candle::CustomOp3 for LayerNorm {
         _res: &Tensor,
         grad_res: &Tensor,
     ) -> Result<(Option<Tensor>, Option<Tensor>, Option<Tensor>)> {
+        // The forward saved its row statistics (cuda, f32): ATen's backward, two launches.
+        let saved = self
+            .stats
+            .lock()
+            .map_err(|_| candle::Error::Msg("layer-norm: statistics lock poisoned".into()))?
+            .clone();
+        if let Some((mean, rstd)) = saved {
+            if [arg1.dtype(), arg2.dtype(), grad_res.dtype()] == [DType::F32; 3] {
+                let x = arg1.contiguous()?;
+                let gamma = arg2.contiguous()?;
+                let dy = grad_res.contiguous()?;
+                let dx = x.apply_op3_no_bwd(
+                    &gamma,
+                    &dy,
+                    &LayerNormBwdDxStats {
+                        mean: mean.clone(),
+                        rstd: rstd.clone(),
+                    },
+                )?;
+                let gb = x.apply_op2_no_bwd(&dy, &LayerNormBwdGammaBeta { mean, rstd })?;
+                return Ok((Some(dx), Some(gb.get(0)?), Some(gb.get(1)?)));
+            }
+        }
+
         let x_dtype = arg1.dtype();
         let internal = match x_dtype {
             candle::DType::F16 | candle::DType::BF16 => candle::DType::F32,
@@ -1229,6 +1436,9 @@ impl candle::CustomOp3 for LayerNorm {
 
         use candle::backend::BackendStorage;
         let dev = s1.device();
+        if [s1.dtype(), s2.dtype(), s3.dtype()] == [DType::F32; 3] {
+            return self.cuda_fwd_f32_saving_stats(s1, l1, s2, l2, s3, l3);
+        }
         let slice = S { eps: self.eps }.map(&s1.slice, l1, &s2.slice, l2, &s3.slice, l3, dev)?;
         let dst = candle::cuda_backend::CudaStorage {
             slice,
@@ -1294,6 +1504,79 @@ impl candle::CustomOp3 for LayerNorm {
     }
 }
 
+impl LayerNorm {
+    /// The cuda f32 forward: the same kernel body as `layernorm_f32`, entered through
+    /// `layernorm_stats_f32` so lane 0 of each row also writes its mean and rstd, kept in
+    /// `self.stats` for `bwd`.
+    #[cfg(feature = "cuda")]
+    fn cuda_fwd_f32_saving_stats(
+        &self,
+        s1: &candle::CudaStorage,
+        l1: &Layout,
+        s2: &candle::CudaStorage,
+        l2: &Layout,
+        s3: &candle::CudaStorage,
+        l3: &Layout,
+    ) -> Result<(candle::CudaStorage, Shape)> {
+        use candle::backend::BackendStorage;
+        use candle::cuda_backend::cudarc::driver::{LaunchConfig, PushKernelArg};
+        use candle::cuda_backend::{kernels, WrapErr};
+
+        let what = "layer-norm";
+        let src = contiguous_f32(s1, l1, what)?;
+        let alpha = contiguous_f32(s2, l2, what)?;
+        let beta = contiguous_f32(s3, l3, what)?;
+        let el = l1.shape().elem_count();
+        let n_cols = l1.dims()[l1.shape().rank() - 1];
+        let n_rows = el / n_cols;
+        let block_size = if n_cols < 1024 { 32 } else { 1024 };
+        let cfg = LaunchConfig {
+            grid_dim: (n_rows as u32, 1, 1),
+            block_dim: (block_size, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let dev = s1.device();
+        let func = dev.get_or_load_func("layernorm_stats_f32", &kernels::REDUCE)?;
+        // SAFETY: every element is written by the kernel (one block per row: all columns of
+        // dst, and that row's mean and rstd).
+        let (dst, mean, rstd) = unsafe {
+            (
+                dev.alloc::<f32>(el)?,
+                dev.alloc::<f32>(n_rows)?,
+                dev.alloc::<f32>(n_rows)?,
+            )
+        };
+        let mut builder = func.builder();
+        builder.arg(&src);
+        builder.arg(&dst);
+        builder.arg(&alpha);
+        builder.arg(&beta);
+        builder.arg(&mean);
+        builder.arg(&rstd);
+        candle::builder_arg!(builder, n_cols as i32, block_size as i32, self.eps);
+        // SAFETY: ffi.
+        unsafe { builder.launch(cfg) }.w()?;
+
+        let stat = |slice| {
+            Tensor::from_storage(
+                candle::Storage::Cuda(candle::CudaStorage::wrap_cuda_slice(slice, dev.clone())),
+                n_rows,
+                candle::op::BackpropOp::none(),
+                false,
+            )
+        };
+        *self
+            .stats
+            .lock()
+            .map_err(|_| candle::Error::Msg("layer-norm: statistics lock poisoned".into()))? =
+            Some((stat(mean), stat(rstd)));
+        Ok((
+            candle::CudaStorage::wrap_cuda_slice(dst, dev.clone()),
+            l1.shape().clone(),
+        ))
+    }
+}
+
 pub fn layer_norm_slow(x: &Tensor, alpha: &Tensor, beta: &Tensor, eps: f32) -> Result<Tensor> {
     let x_dtype = x.dtype();
     let internal_dtype = match x_dtype {
@@ -1326,7 +1609,14 @@ pub fn layer_norm(xs: &Tensor, alpha: &Tensor, beta: &Tensor, eps: f32) -> Resul
             beta.shape()
         )
     }
-    xs.apply_op3(alpha, beta, LayerNorm { eps })
+    xs.apply_op3(
+        alpha,
+        beta,
+        LayerNorm {
+            eps,
+            stats: std::sync::Mutex::default(),
+        },
+    )
 }
 
 /// The linear layer with its bias fused into the matmul, `y = x @ w^T + b`.
