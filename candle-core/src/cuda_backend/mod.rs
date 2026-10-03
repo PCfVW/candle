@@ -452,6 +452,66 @@ impl<U: UnaryOpT> Map1 for U {
     }
 }
 
+/// `dy * gelu_erf'(x)` in one launch (`gelu_erf_bwd_mul_f32`): the GELU (erf) backward of
+/// `backprop.rs` without its separate multiply. f32, both contiguous and of one shape; bit-identical
+/// to `x.gelu_erf_bwd()` then the multiply (same derivative code, explicitly rounded product).
+pub(crate) struct GeluErfBwdMul;
+
+/// The contiguous f32 view of an operand.
+fn contiguous_f32<'a>(s: &'a CudaStorage, l: &Layout) -> Result<cudarc::driver::CudaView<'a, f32>> {
+    match l.contiguous_offsets() {
+        Some((o1, o2)) => Ok(s.as_cuda_slice::<f32>()?.slice(o1..o2)),
+        None => Err(crate::Error::RequiresContiguous {
+            op: "gelu-erf-bwd-mul",
+        }
+        .bt()),
+    }
+}
+
+impl crate::CustomOp2 for GeluErfBwdMul {
+    fn name(&self) -> &'static str {
+        "gelu-erf-bwd-mul"
+    }
+
+    fn cpu_fwd(
+        &self,
+        _: &CpuStorage,
+        _: &Layout,
+        _: &CpuStorage,
+        _: &Layout,
+    ) -> Result<(CpuStorage, crate::Shape)> {
+        crate::bail!("gelu-erf-bwd-mul runs on cuda only; backprop composes it elsewhere")
+    }
+
+    fn cuda_fwd(
+        &self,
+        s1: &CudaStorage,
+        l1: &Layout,
+        s2: &CudaStorage,
+        l2: &Layout,
+    ) -> Result<(CudaStorage, crate::Shape)> {
+        let (x, dy) = (contiguous_f32(s1, l1)?, contiguous_f32(s2, l2)?);
+        let n = l1.shape().elem_count();
+        let dev = &s1.device;
+        let func = dev.get_or_load_func("gelu_erf_bwd_mul_f32", &kernels::UNARY)?;
+        // SAFETY: every element is written by the kernel (the float4 body and the scalar tail
+        // together cover 0..n).
+        let out = unsafe { dev.alloc::<f32>(n)? };
+        let cfg = LaunchConfig::for_num_elems(n.div_ceil(4) as u32);
+        let mut builder = func.builder();
+        barg!(builder, n);
+        builder.arg(&x);
+        builder.arg(&dy);
+        builder.arg(&out);
+        // SAFETY: ffi; reads n floats of x and dy, writes n of out.
+        unsafe { builder.launch(cfg) }.w()?;
+        Ok((
+            CudaStorage::wrap_cuda_slice(out, dev.clone()),
+            l1.shape().clone(),
+        ))
+    }
+}
+
 fn slice_ptr<T: DeviceRepr>(v: &CudaSlice<T>, lo: usize) -> (u64, cudarc::driver::SyncOnDrop<'_>) {
     let (_, guard) = v.device_ptr(v.stream());
     let (ptr, _) = v.slice(lo..).device_ptr(v.stream());

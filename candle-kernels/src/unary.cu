@@ -90,6 +90,43 @@ __device__ __forceinline__ T gelu_erf_bwd_fn(T x) {
   return normcdfg(x) + x * expg(-x * x / (T)2.0) * (T)0.3989422804014327;
 }
 
+// dy * gelu_erf'(x) in ONE launch, f32, contiguous: the GELU (erf) backward without the separate
+// multiply the autograd rule otherwise launches over the MLP hidden (ATen's
+// GeluBackwardCUDAKernelImpl is likewise one binary kernel). The derivative is the SAME inlined
+// gelu_erf_bwd_fn and the product an explicitly rounded __fmul_rn, so nothing can contract
+// differently from the two-kernel path: the result is bit-identical to
+// `ugelu_erf_bwd` followed by `bmul`. float4 when all three pointers are 16-byte aligned (ATen's
+// vectorized policy, CUDALoops.cuh), a scalar tail and a scalar fallback otherwise.
+extern "C" __global__ void gelu_erf_bwd_mul_f32(
+    const size_t numel,
+    const float *x,
+    const float *dy,
+    float *out
+) {
+    const size_t stride = (size_t)blockDim.x * gridDim.x;
+    const size_t tid = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    size_t done = 0;
+    if (((((size_t)x) | ((size_t)dy) | ((size_t)out)) & 15) == 0) {
+        const size_t n4 = numel / 4;
+        const float4 *x4 = reinterpret_cast<const float4 *>(x);
+        const float4 *g4 = reinterpret_cast<const float4 *>(dy);
+        float4 *o4 = reinterpret_cast<float4 *>(out);
+        for (size_t i = tid; i < n4; i += stride) {
+            const float4 a = x4[i], g = g4[i];
+            float4 r;
+            r.x = __fmul_rn(g.x, gelu_erf_bwd_fn(a.x));
+            r.y = __fmul_rn(g.y, gelu_erf_bwd_fn(a.y));
+            r.z = __fmul_rn(g.z, gelu_erf_bwd_fn(a.z));
+            r.w = __fmul_rn(g.w, gelu_erf_bwd_fn(a.w));
+            o4[i] = r;
+        }
+        done = n4 * 4;
+    }
+    for (size_t i = done + tid; i < numel; i += stride) {
+        out[i] = __fmul_rn(dy[i], gelu_erf_bwd_fn(x[i]));
+    }
+}
+
 template<typename T>
 __device__ __forceinline__ T gelu_fwd(T x) {
     T x_sq = x * x;
