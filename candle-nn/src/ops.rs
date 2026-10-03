@@ -1170,25 +1170,50 @@ impl candle::CustomOp2 for LayerNormBwdGammaBeta {
         let el = l1.shape().elem_count();
         let n_cols = l1.dims()[l1.shape().rank() - 1];
         let n_rows = el / n_cols;
-        // ATen's launch for 256 <= rows < 64K: block (32, 32), grid ceil(cols / 32).
+        // ATen's launch for 256 <= rows < 64K: block (32, 32), grid ceil(cols / 32) -- times
+        // `splits` slices of the rows (ATen's large-M variant), so a wide card has blocks to run:
+        // one per 1024 rows, at most 32. A function of the row count only, never of the card, so
+        // every card adds in the same order; 1 is the single-pass kernel.
+        let splits = (n_rows / 1024).clamp(1, 32);
         let cfg = LaunchConfig {
-            grid_dim: (n_cols.div_ceil(32) as u32, 1, 1),
+            grid_dim: (n_cols.div_ceil(32) as u32, splits as u32, 1),
             block_dim: (32, 32, 1),
             shared_mem_bytes: 0,
         };
         let dev = s1.device();
         let func = dev.get_or_load_func("layernorm_bwd_gamma_beta_f32", &kernels::REDUCE)?;
-        // SAFETY: every element is written: each column's dgamma and dbeta by its warp.
-        let dst = unsafe { dev.alloc::<f32>(2 * n_cols)? };
+        // SAFETY: every element is written: each split's dgamma and dbeta by its column warps.
+        let part = unsafe { dev.alloc::<f32>(splits * 2 * n_cols)? };
         let mut builder = func.builder();
         builder.arg(&dy);
         builder.arg(&x);
         builder.arg(&mean);
         builder.arg(&rstd);
-        builder.arg(&dst);
+        builder.arg(&part);
         candle::builder_arg!(builder, n_rows as i32, n_cols as i32);
         // SAFETY: ffi; reads dy and x (el floats each) and n_rows statistics.
         unsafe { builder.launch(cfg) }.w()?;
+        let dst = if splits == 1 {
+            part
+        } else {
+            let func =
+                dev.get_or_load_func("layernorm_bwd_gamma_beta_sum_f32", &kernels::REDUCE)?;
+            let n = 2 * n_cols;
+            // SAFETY: one thread per element writes it.
+            let dst = unsafe { dev.alloc::<f32>(n)? };
+            let mut builder = func.builder();
+            builder.arg(&part);
+            builder.arg(&dst);
+            candle::builder_arg!(builder, splits as i32, n as i32);
+            let cfg = LaunchConfig {
+                grid_dim: (n.div_ceil(256) as u32, 1, 1),
+                block_dim: (256, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            // SAFETY: ffi; reads splits x n partials, writes n.
+            unsafe { builder.launch(cfg) }.w()?;
+            dst
+        };
         Ok((
             candle::CudaStorage::wrap_cuda_slice(dst, dev.clone()),
             Shape::from((2, n_cols)),
