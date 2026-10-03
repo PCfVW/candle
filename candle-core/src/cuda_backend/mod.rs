@@ -604,8 +604,27 @@ impl Map2InPlace for IndexAdd<'_> {
         let src_dim_sz = src_l.dims()[dim];
         let dst_dim_sz = dst_l.dims()[dim];
         let ids_dim_sz = ids_l.dims()[0];
-        let cfg = LaunchConfig::for_num_elems((left_sz * right_sz) as u32);
-        let func = dev.get_or_load_func(&kernel_name::<T>(name), &kernels::INDEXING)?;
+        // A small destination (an embedding table's rows, a class count) takes the kernel with
+        // one thread per destination element: bit-identical results, without the per-column
+        // serial chain over every id (see `index_add_small_dst` in indexing.cu). f8 has no twin.
+        let small =
+            dst_dim_sz <= INDEX_ADD_SMALL_DST && left_sz <= 65_535 && T::DTYPE != DType::F8E4M3;
+        let (name, cfg) = if small {
+            let cfg = LaunchConfig {
+                grid_dim: (
+                    right_sz.div_ceil(INDEX_ADD_SMALL_BLOCK as usize) as u32,
+                    dst_dim_sz as u32,
+                    left_sz as u32,
+                ),
+                block_dim: (INDEX_ADD_SMALL_BLOCK, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            (name.replacen("ia_", "ias_", 1), cfg)
+        } else {
+            let cfg = LaunchConfig::for_num_elems((left_sz * right_sz) as u32);
+            (name.to_string(), cfg)
+        };
+        let func = dev.get_or_load_func(&kernel_name::<T>(&name), &kernels::INDEXING)?;
         let mut builder = func.builder();
         barg!(builder, ids);
         barg!(builder, ids_dim_sz);
@@ -617,6 +636,13 @@ impl Map2InPlace for IndexAdd<'_> {
         Ok(())
     }
 }
+
+/// Largest destination dimension routed to the one-thread-per-destination `index_add` kernel:
+/// its work is dst_dim_size x ids_dim_size id comparisons per column, cheap for an embedding
+/// table of a few hundred rows, wasteful for a 50k-token vocabulary.
+const INDEX_ADD_SMALL_DST: usize = 1024;
+/// Threads per block of that kernel, as `IAS_BLOCK` in indexing.cu.
+const INDEX_ADD_SMALL_BLOCK: u32 = 128;
 
 struct Scatter<'a>(&'a CudaStorage, &'a Layout, usize);
 impl Map2InPlace for Scatter<'_> {
