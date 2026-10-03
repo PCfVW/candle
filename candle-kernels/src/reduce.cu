@@ -729,6 +729,15 @@ __device__ void layernorm_bwd_dx_stats(const T * x, const T * alpha, const T * d
 // its partial sums through shared memory and each warp reduces one column over ty with
 // shuffles. Fixed order, no atomics: deterministic. Output packed [2, cols]: dgamma in row 0,
 // dbeta in row 1 (a candle CustomOp returns one buffer).
+//
+// SPLIT ALONG THE ROWS (gridDim.y = S > 1): ATen's large-M variant (its launcher, for rows > 64K,
+// gives each y-block a slice of the rows and reduces the partials with a .sum(0)). Block
+// (bx, by) takes tiles by, by + S, by + 2S, ... -- the stride ATen's helper loop already uses --
+// and writes its partial sums to dgb + by * 2 * cols; `layernorm_bwd_gamma_beta_sum_f32` then adds
+// the S partials of each column in index order. Still deterministic, and S depends on the row
+// count only, never on the card. With 12 blocks (384 columns) an RTX 5090's 170 SMs measured
+// this kernel -- ours and ATen's alike -- at 2x the bandwidth bound; S = 1 is the single-pass
+// kernel exactly.
 #define GB_BX 32
 #define GB_BY 32
 #define GB_ROWS 256
@@ -736,12 +745,12 @@ __device__ void layernorm_bwd_dx_stats(const T * x, const T * alpha, const T * d
 extern "C" __global__ void __launch_bounds__(GB_BX * GB_BY) layernorm_bwd_gamma_beta_f32(
     const float * __restrict__ dy, const float * __restrict__ x, const float * __restrict__ mean,
     const float * __restrict__ rstd, float * __restrict__ dgb, const int n_rows, const int n_cols) {
-    float * dgamma = dgb;
-    float * dbeta = dgb + n_cols;
+    float * dgamma = dgb + (size_t)blockIdx.y * 2 * n_cols;
+    float * dbeta = dgamma + n_cols;
     const int col = blockIdx.x * GB_BX + threadIdx.x;
     const int lane = threadIdx.x;  // GB_BX == WARP_SIZE: a warp is one ty, all 32 columns
     float dg_sum = 0.f, db_sum = 0.f;
-    for (int m0 = 0; m0 < n_rows; m0 += GB_ROWS) {
+    for (int m0 = blockIdx.y * GB_ROWS; m0 < n_rows; m0 += GB_ROWS * gridDim.y) {
         const int r0 = m0 + threadIdx.y * GB_RPT;
         float warp_mean = 0.f, warp_rstd = 0.f;
         if (lane < GB_RPT && r0 + lane < n_rows) {
@@ -784,6 +793,19 @@ extern "C" __global__ void __launch_bounds__(GB_BX * GB_BY) layernorm_bwd_gamma_
         dgamma[out] = reg_dg;
         dbeta[out] = reg_db;
     }
+}
+
+// The second pass of the row-split dgamma/dbeta: out[c] = sum over s of part[s][c], s in order,
+// for the 2 * cols entries of the packed [2, cols] gradient. One thread per entry.
+extern "C" __global__ void layernorm_bwd_gamma_beta_sum_f32(
+    const float * __restrict__ part, float * __restrict__ out, const int splits, const int n) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= n) return;
+    float acc = 0.f;
+    for (int s = 0; s < splits; ++s) {
+        acc += part[(size_t)s * n + c];
+    }
+    out[c] = acc;
 }
 
 // Backward of softmax over the last dimension: dx = y * (dy - sum(dy * y)),

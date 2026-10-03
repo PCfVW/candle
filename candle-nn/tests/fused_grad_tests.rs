@@ -248,32 +248,44 @@ fn linear_with_bias_cuda_matches_composed() -> Result<()> {
 
 /// The cuda route the cpu tests cannot reach: the f32 forward SAVES its row statistics in the
 /// op, and the backward runs two kernels from them (ATen's grad-input and GammaBeta structure).
-/// Held to the composed graph's autograd on the same device, at the trainer's width and at a
-/// ragged shape (rows not a multiple of the 256-row tile, columns not a multiple of 32); and two
-/// runs must agree bitwise (the column reduction has a fixed order, no atomics).
+/// Held to the composed graph's autograd in F64 ON THE CPU -- an fp32 composed reference sums
+/// dgamma / dbeta over thousands of rows with more error than the kernel itself (measured at 4100
+/// rows: 3.5e-7 normwise against fp64, the kernel 1.1e-7), so it cannot be the bar. Shapes: the
+/// trainer's width, a ragged one (rows not a multiple of the 256-row tile, columns not a multiple
+/// of 32), and 4100 rows -- split along the rows into 4 slices of uneven tile counts plus the
+/// in-order second pass; and two runs must agree bitwise (fixed order everywhere, no atomics).
 #[cfg(feature = "cuda")]
 #[test]
 fn fused_layer_norm_cuda_backward_matches_autograd() -> Result<()> {
     let dev = Device::new_cuda(0)?;
-    for (a, b, hidden) in [(4, 240, 384), (3, 7, 45)] {
+    for (a, b, hidden) in [(4, 240, 384), (3, 7, 45), (5, 820, 384)] {
         let x0 = seeded((a, b, hidden), 2.0, &dev)?;
         let gamma0: Vec<f32> = (0..hidden).map(|i| 1.0 + (i as f32) * 0.011).collect();
         let beta0: Vec<f32> = (0..hidden).map(|i| (i as f32) * 0.007 - 0.2).collect();
         let eps = 1e-5_f32;
 
+        // fused: f32 on cuda; reference: the composed graph in f64 on the cpu.
         let grads_of = |fused: bool| -> Result<(Vec<f32>, Vec<f32>, Vec<f32>)> {
-            let v = Var::from_tensor(&x0)?;
-            let g = Var::from_tensor(&Tensor::from_vec(gamma0.clone(), hidden, &dev)?)?;
-            let bb = Var::from_tensor(&Tensor::from_vec(beta0.clone(), hidden, &dev)?)?;
+            let (d, dt) = if fused {
+                (dev.clone(), DType::F32)
+            } else {
+                (Device::Cpu, DType::F64)
+            };
+            let x = x0.to_device(&d)?.to_dtype(dt)?;
+            let v = Var::from_tensor(&x)?;
+            let g = Var::from_tensor(&Tensor::from_vec(gamma0.clone(), hidden, &d)?.to_dtype(dt)?)?;
+            let bb = Var::from_tensor(&Tensor::from_vec(beta0.clone(), hidden, &d)?.to_dtype(dt)?)?;
             let y = if fused {
                 candle_nn::ops::layer_norm(v.as_tensor(), g.as_tensor(), bb.as_tensor(), eps)?
             } else {
                 layer_norm_composed(v.as_tensor(), g.as_tensor(), bb.as_tensor(), eps as f64)?
             };
-            let grads = (y * cotangent(&x0)?)?.sum_all()?.backward()?;
-            let dx = grads.get(&v).expect("dx").flatten_all()?.to_vec1()?;
-            let dg = grads.get(&g).expect("dgamma").to_vec1()?;
-            let db = grads.get(&bb).expect("dbeta").to_vec1()?;
+            let ct = cotangent(&x0)?.to_device(&d)?.to_dtype(dt)?;
+            let grads = (y * ct)?.sum_all()?.backward()?;
+            let f32_of = |t: &Tensor| t.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>();
+            let dx = f32_of(grads.get(&v).expect("dx"))?;
+            let dg = f32_of(grads.get(&g).expect("dgamma"))?;
+            let db = f32_of(grads.get(&bb).expect("dbeta"))?;
             Ok((dx, dg, db))
         };
 
@@ -282,10 +294,10 @@ fn fused_layer_norm_cuda_backward_matches_autograd() -> Result<()> {
         for (name, f, c) in [("dx", &fx, &cx), ("dgamma", &fg, &cg), ("dbeta", &fb, &cb)] {
             assert_eq!(f.len(), c.len());
             for (i, (x, y)) in f.iter().zip(c.iter()).enumerate() {
-                // dgamma / dbeta sum up to 960 rows: a relative band.
+                // dgamma / dbeta sum up to 4100 rows: a relative band, against fp64.
                 assert!(
                     (x - y).abs() <= 1e-5 * (1.0 + y.abs()),
-                    "({a}, {b}, {hidden}) cuda layer_norm {name}[{i}]: fused {x} vs autograd {y}"
+                    "({a}, {b}, {hidden}) cuda layer_norm {name}[{i}]: fused {x} vs fp64 {y}"
                 );
             }
         }
