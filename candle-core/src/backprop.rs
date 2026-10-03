@@ -3,6 +3,30 @@ use crate::op::{BinaryOp, Op, ReduceOp, UnaryOp};
 use crate::{Error, Result, Tensor, TensorId};
 use std::collections::{hash_map::Entry, HashMap};
 
+/// `dy * gelu_erf'(x)` in one cuda launch when both are contiguous f32 of one shape, `None`
+/// otherwise (the caller then composes the derivative and the product: the same numbers).
+#[cfg(feature = "cuda")]
+fn fused_gelu_erf_bwd_mul(x: &Tensor, dy: &Tensor) -> Result<Option<Tensor>> {
+    if x.device().is_cuda()
+        && x.dtype() == crate::DType::F32
+        && dy.dtype() == crate::DType::F32
+        && x.shape() == dy.shape()
+        && x.is_contiguous()
+        && dy.is_contiguous()
+    {
+        return Ok(Some(
+            x.apply_op2_no_bwd(dy, &crate::cuda_backend::GeluErfBwdMul)?,
+        ));
+    }
+    Ok(None)
+}
+
+/// Without cuda there is no fused path.
+#[cfg(not(feature = "cuda"))]
+fn fused_gelu_erf_bwd_mul(_: &Tensor, _: &Tensor) -> Result<Option<Tensor>> {
+    Ok(None)
+}
+
 // arg has been reduced to node via reduce_dims, expand it back to arg.
 // This has to handle keepdims.
 fn broadcast_back(arg: &Tensor, node: &Tensor, reduced_dims: &[usize]) -> Result<Tensor> {
@@ -595,7 +619,13 @@ impl Tensor {
                         // d/dx gelu_erf(x) = Phi(x) + x * phi(x), computed by a single fused
                         // kernel; the composed chain it replaces was seven full-tensor launches
                         // on the widest activations in a transformer (the MLP hidden).
-                        grads.accumulate(arg, &(&grad * arg.gelu_erf_bwd()?)?)?;
+                        // On cuda with contiguous f32 tensors the product is part of the same
+                        // launch (`GeluErfBwdMul`), bit-identical to the two ops below.
+                        let g = match fused_gelu_erf_bwd_mul(arg, &grad)? {
+                            Some(g) => g,
+                            None => (&grad * arg.gelu_erf_bwd()?)?,
+                        };
+                        grads.accumulate(arg, &g)?;
                     }
                     Op::Unary(_, UnaryOp::GeluErfBwd) => {
                         Err(Error::BackwardNotSupported { op: "gelu-erf-bwd" })?
