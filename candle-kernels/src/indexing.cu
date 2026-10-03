@@ -146,6 +146,106 @@ __device__ void index_add(
       }
 }
 
+// index_add for a SMALL destination dimension: one thread per DESTINATION element, where
+// `index_add` above has one thread per (left, right) pair walking every id. With dim 0 of an
+// embedding table (left 1, right = hidden) that is only `hidden` threads, each a chain of
+// `ids_dim_size` dependent read-modify-writes to global memory: latency-bound, so a faster card
+// does not help (7.6 ms per step for 30,720 ids x 384 columns on an RTX 5090).
+//
+// Here block (bx, v, pre) owns destination row v of slice `pre`, columns 128 bx .. +128. Ids
+// come in chunks of 1024; each of the 4 warps scans its own contiguous 256 of them, 32 at a time,
+// and appends the positions holding id v to a warp-private list IN ORDER (ballot + prefix
+// popcount). The block then walks the four lists in warp order -- which is id order -- and each
+// thread adds the matching source element of its column, the loads independent of the adds so
+// they pipeline. Each thread starts from out[v, c], so every output is
+// ((out + g_1) + g_2) + ... in id order: exactly `index_add`'s arithmetic, BIT-IDENTICAL to it
+// (and to the cpu backend, which adds in the same order). The scan is parallel; only the
+// ~ids / rows matches are walked serially. The work still grows with dst_dim_size x
+// ids_dim_size, so the launcher picks this kernel only for small destinations. ATen's embedding
+// backward instead sorts the ids (cub radix sort) and sums segments; a device-wide sort is not
+// callable from candle's PTX-only kernels.
+#define IAS_BLOCK 128
+#define IAS_WARPS (IAS_BLOCK / 32)
+#define IAS_CHUNK 1024
+#define IAS_PER_WARP (IAS_CHUNK / IAS_WARPS)
+template<typename T, typename I>
+__device__ void index_add_small_dst(
+    const I *ids,
+    const size_t ids_dim_size,
+    const T *inp,
+    T *out,
+    const size_t left_size,
+    const size_t src_dim_size,
+    const size_t dst_dim_size,
+    const size_t right_size
+) {
+    __shared__ unsigned int s_pos[IAS_WARPS][IAS_PER_WARP];
+    __shared__ unsigned int s_cnt[IAS_WARPS];
+    const unsigned int lane = threadIdx.x % 32;
+    const unsigned int warp = threadIdx.x / 32;
+    const size_t post = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    const size_t v = blockIdx.y;
+    const size_t pre = blockIdx.z;
+    const bool active = post < right_size;
+    const size_t dst_i = (pre * dst_dim_size + v) * right_size + post;
+    const T *src = inp + pre * ids_dim_size * right_size + post;
+    T acc{};
+    if (active) {
+        acc = out[dst_i];
+    }
+    for (size_t j0 = 0; j0 < ids_dim_size; j0 += IAS_CHUNK) {
+        // 1. Each warp compacts the matching positions of its 256 ids, in order.
+        unsigned int cnt = 0;
+        const unsigned int base = warp * IAS_PER_WARP;
+        for (unsigned int r = 0; r < IAS_PER_WARP; r += 32) {
+            const unsigned int pos = base + r + lane;
+            bool match = false;
+            if (j0 + pos < ids_dim_size) {
+                const I idx = ids[j0 + pos];
+                if (idx < max_value<I>()) {
+                    assert(idx < dst_dim_size);
+                    match = (size_t)idx == v;
+                }
+            }
+            const unsigned int ballot = __ballot_sync(0xffffffffu, match);
+            if (match) {
+                s_pos[warp][cnt + __popc(ballot & ((1u << lane) - 1u))] = pos;
+            }
+            cnt += __popc(ballot);
+        }
+        if (lane == 0) {
+            s_cnt[warp] = cnt;
+        }
+        __syncthreads();
+        // 2. Every thread walks the four lists in warp order: id order.
+        if (active) {
+            for (unsigned int w = 0; w < IAS_WARPS; ++w) {
+                const unsigned int n = s_cnt[w];
+#pragma unroll 4
+                for (unsigned int m = 0; m < n; ++m) {
+                    acc += src[(j0 + s_pos[w][m]) * right_size];
+                }
+            }
+        }
+        __syncthreads();  // the lists are rewritten by the next chunk
+    }
+    if (active) {
+        out[dst_i] = acc;
+    }
+}
+
+#define IAS_OP(TYPENAME, INDEX_TYPENAME, FN_NAME) \
+extern "C" __global__ void FN_NAME(  \
+    const INDEX_TYPENAME *ids, \
+    const size_t ids_dim_size, \
+    const TYPENAME *inp, \
+    TYPENAME *out, \
+    const size_t left_size, \
+    const size_t src_dim_size, \
+    const size_t dst_dim_size, \
+    const size_t right_size \
+) { index_add_small_dst(ids, ids_dim_size, inp, out, left_size, src_dim_size, dst_dim_size, right_size); } \
+
 #if __CUDA_ARCH__ >= 890
 #define F8E4M3_TO_FLOAT(x) __half2float(__nv_cvt_fp8_to_halfraw(x.__x, __NV_E4M3))
 
@@ -315,8 +415,11 @@ GATHER_OP(__nv_bfloat16, int64_t, gather_i64_bf16)
 GATHER_OP(__nv_bfloat16, uint32_t, gather_u32_bf16)
 GATHER_OP(__nv_bfloat16, uint8_t, gather_u8_bf16)
 IA_OP(__nv_bfloat16, int64_t, ia_i64_bf16)
+IAS_OP(__nv_bfloat16, int64_t, ias_i64_bf16)
 IA_OP(__nv_bfloat16, uint32_t, ia_u32_bf16)
+IAS_OP(__nv_bfloat16, uint32_t, ias_u32_bf16)
 IA_OP(__nv_bfloat16, uint8_t, ia_u8_bf16)
+IAS_OP(__nv_bfloat16, uint8_t, ias_u8_bf16)
 SA_OP(__nv_bfloat16, int64_t, sa_i64_bf16)
 SA_OP(__nv_bfloat16, uint32_t, sa_u32_bf16)
 SA_OP(__nv_bfloat16, uint8_t, sa_u8_bf16)
@@ -356,8 +459,11 @@ GATHER_OP(__half, int64_t, gather_i64_f16)
 GATHER_OP(__half, uint32_t, gather_u32_f16)
 GATHER_OP(__half, uint8_t, gather_u8_f16)
 IA_OP(__half, int64_t, ia_i64_f16)
+IAS_OP(__half, int64_t, ias_i64_f16)
 IA_OP(__half, uint32_t, ia_u32_f16)
+IAS_OP(__half, uint32_t, ias_u32_f16)
 IA_OP(__half, uint8_t, ia_u8_f16)
+IAS_OP(__half, uint8_t, ias_u8_f16)
 SA_OP(__half, int64_t, sa_i64_f16)
 SA_OP(__half, uint32_t, sa_u32_f16)
 SA_OP(__half, uint8_t, sa_u8_f16)
@@ -403,22 +509,37 @@ GATHER_OP(uint32_t, uint8_t, gather_u8_u32)
 GATHER_OP(int64_t, uint8_t, gather_u8_i64)
 
 IA_OP(float, int64_t, ia_i64_f32)
+IAS_OP(float, int64_t, ias_i64_f32)
 IA_OP(double, int64_t, ia_i64_f64)
+IAS_OP(double, int64_t, ias_i64_f64)
 IA_OP(uint8_t, int64_t, ia_i64_u8)
+IAS_OP(uint8_t, int64_t, ias_i64_u8)
 IA_OP(int64_t, int64_t, ia_i64_i64)
+IAS_OP(int64_t, int64_t, ias_i64_i64)
 IA_OP(uint32_t, int64_t, ia_i64_u32)
+IAS_OP(uint32_t, int64_t, ias_i64_u32)
 
 IA_OP(float, uint32_t, ia_u32_f32)
+IAS_OP(float, uint32_t, ias_u32_f32)
 IA_OP(double, uint32_t, ia_u32_f64)
+IAS_OP(double, uint32_t, ias_u32_f64)
 IA_OP(uint8_t, uint32_t, ia_u32_u8)
+IAS_OP(uint8_t, uint32_t, ias_u32_u8)
 IA_OP(int64_t, uint32_t, ia_u32_i64)
+IAS_OP(int64_t, uint32_t, ias_u32_i64)
 IA_OP(uint32_t, uint32_t, ia_u32_u32)
+IAS_OP(uint32_t, uint32_t, ias_u32_u32)
 
 IA_OP(float, uint8_t, ia_u8_f32)
+IAS_OP(float, uint8_t, ias_u8_f32)
 IA_OP(double, uint8_t, ia_u8_f64)
+IAS_OP(double, uint8_t, ias_u8_f64)
 IA_OP(uint8_t, uint8_t, ia_u8_u8)
+IAS_OP(uint8_t, uint8_t, ias_u8_u8)
 IA_OP(uint32_t, uint8_t, ia_u8_u32)
+IAS_OP(uint32_t, uint8_t, ias_u8_u32)
 IA_OP(int64_t, uint8_t, ia_u8_i64)
+IAS_OP(int64_t, uint8_t, ias_u8_i64)
 
 SA_OP(float, int64_t, sa_i64_f32)
 SA_OP(double, int64_t, sa_i64_f64)
