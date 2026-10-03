@@ -122,8 +122,12 @@ static __device__ __forceinline__ float warp_reduce_sum(float x) {
 
 // LayerNorm implementation adapted from ggml, accumulation is made using f32.
 // https://github.com/ggerganov/llama.cpp/blob/d59bd97065cd7ded6c4ecab54b1d5e0b1b11e318/ggml-cuda.cu#L477
+// `mean_out` / `rstd_out`, when not null, receive each row's mean and 1/sqrt(var + eps): the
+// statistics ATen's forward saves for its backward (vectorized_layer_norm_kernel_impl, thread 0
+// writing mean[i1] and rstd[i1]), so the backward does not recompute them.
 template <typename T>
-__device__ void layernorm(const T * x, T * dst, const T * alpha, const T * beta, const int ncols, const int block_size, const float eps) {
+__device__ void layernorm(const T * x, T * dst, const T * alpha, const T * beta, const int ncols, const int block_size, const float eps,
+                          float * mean_out = nullptr, float * rstd_out = nullptr) {
     const int row = blockIdx.x*blockDim.y + threadIdx.y;
     const int tid = threadIdx.x;
 
@@ -152,6 +156,10 @@ __device__ void layernorm(const T * x, T * dst, const T * alpha, const T * beta,
     const float mean = mean_var.x / ncols;
     const float var = mean_var.y / ncols - mean * mean;
     const float inv_std = rsqrtf(var + eps);
+    if (mean_out != nullptr && tid == 0) {
+        mean_out[row] = mean;
+        rstd_out[row] = inv_std;
+    }
 
     if (alpha == nullptr && beta == nullptr) {
       for (int col = tid; col < ncols; col += block_size) {
@@ -666,6 +674,118 @@ __device__ void layernorm_bwd_dx(const T * x, const T * alpha, const T * dy, T *
     }
 }
 
+// The input gradient again, from the row statistics SAVED by the forward (`layernorm` with
+// mean_out / rstd_out): ATen's layer_norm_grad_input_kernel_vectorized consumes them the same
+// way. The forward and `layernorm_bwd_dx` compute mean and inv_std with the same reduction in
+// the same order, so this kernel's output is bit-identical to `layernorm_bwd_dx`'s; it only
+// skips the first pass over the row.
+template <typename T>
+__device__ void layernorm_bwd_dx_stats(const T * x, const T * alpha, const T * dy, const float * mean_in, const float * rstd_in, T * dst, const int ncols, const int block_size) {
+    const int row = blockIdx.x*blockDim.y + threadIdx.y;
+    const int tid = threadIdx.x;
+
+    __shared__ float2 s_sum[32];
+    int warp_id = threadIdx.x / WARP_SIZE;
+    int lane_id = threadIdx.x % WARP_SIZE;
+
+    const float mean = mean_in[row];
+    const float inv_std = rstd_in[row];
+
+    float2 s = make_float2(0.f, 0.f);
+    for (int col = tid; col < ncols; col += block_size) {
+        const float a = alpha == nullptr ? 1.f : static_cast<float>(alpha[col]);
+        const float g = static_cast<float>(dy[row*ncols + col]) * a;
+        const float xhat = (static_cast<float>(x[row*ncols + col]) - mean) * inv_std;
+        s.x += g;
+        s.y += g * xhat;
+    }
+    s = warp_reduce_sum(s);
+    if (block_size > WARP_SIZE) {
+        __syncthreads();
+        if (lane_id == 0) {
+            s_sum[warp_id] = s;
+        }
+        __syncthreads();
+        s = s_sum[lane_id];
+        s = warp_reduce_sum(s);
+    }
+    const float k1 = s.x / ncols;
+    const float k2 = s.y / ncols;
+
+    for (int col = tid; col < ncols; col += block_size) {
+        const float a = alpha == nullptr ? 1.f : static_cast<float>(alpha[col]);
+        const float g = static_cast<float>(dy[row*ncols + col]) * a;
+        const float xhat = (static_cast<float>(x[row*ncols + col]) - mean) * inv_std;
+        dst[row*ncols + col] = static_cast<T>((g - k1 - xhat * k2) * inv_std);
+    }
+}
+
+// dgamma[c] = sum_r dy[r][c] * (x[r][c] - mean[r]) * rstd[r] and dbeta[c] = sum_r dy[r][c]: the
+// column reductions of the layer-norm backward, in ONE launch. A port of ATen's
+// GammaBetaBackwardCUDAKernelTemplate (aten/src/ATen/native/cuda/layer_norm_kernel.cu, v2.10) at
+// the configuration its launcher picks for 256 <= rows < 64K: block (32, 32), 256-row tiles,
+// grid ceil(cols / 32). Thread (tx, ty) owns column 32 bx + tx and rows ty*8 .. +8 of every
+// tile, with the 8 rows' mean / rstd broadcast by warp shuffle; at the end the block transposes
+// its partial sums through shared memory and each warp reduces one column over ty with
+// shuffles. Fixed order, no atomics: deterministic. Output packed [2, cols]: dgamma in row 0,
+// dbeta in row 1 (a candle CustomOp returns one buffer).
+#define GB_BX 32
+#define GB_BY 32
+#define GB_ROWS 256
+#define GB_RPT (GB_ROWS / GB_BY)
+extern "C" __global__ void __launch_bounds__(GB_BX * GB_BY) layernorm_bwd_gamma_beta_f32(
+    const float * __restrict__ dy, const float * __restrict__ x, const float * __restrict__ mean,
+    const float * __restrict__ rstd, float * __restrict__ dgb, const int n_rows, const int n_cols) {
+    float * dgamma = dgb;
+    float * dbeta = dgb + n_cols;
+    const int col = blockIdx.x * GB_BX + threadIdx.x;
+    const int lane = threadIdx.x;  // GB_BX == WARP_SIZE: a warp is one ty, all 32 columns
+    float dg_sum = 0.f, db_sum = 0.f;
+    for (int m0 = 0; m0 < n_rows; m0 += GB_ROWS) {
+        const int r0 = m0 + threadIdx.y * GB_RPT;
+        float warp_mean = 0.f, warp_rstd = 0.f;
+        if (lane < GB_RPT && r0 + lane < n_rows) {
+            warp_mean = mean[r0 + lane];
+            warp_rstd = rstd[r0 + lane];
+        }
+        __syncwarp();
+        float dy_regs[GB_RPT], x_regs[GB_RPT];
+#pragma unroll
+        for (int i = 0; i < GB_RPT; ++i) {
+            const int r = r0 + i;
+            const bool active = col < n_cols && r < n_rows;
+            dy_regs[i] = active ? dy[(int64_t)r * n_cols + col] : 0.f;
+            x_regs[i] = active ? x[(int64_t)r * n_cols + col] : 0.f;
+        }
+#pragma unroll
+        for (int i = 0; i < GB_RPT; ++i) {
+            const float rstd_reg = __shfl_sync(0xffffffffu, warp_rstd, i);
+            const float mean_reg = __shfl_sync(0xffffffffu, warp_mean, i);
+            dg_sum += dy_regs[i] * (x_regs[i] - mean_reg) * rstd_reg;
+            db_sum += dy_regs[i];
+        }
+    }
+
+    __shared__ float s_dg[GB_BY][GB_BX + 1];
+    __shared__ float s_db[GB_BY][GB_BX + 1];
+    s_dg[threadIdx.y][threadIdx.x] = dg_sum;
+    s_db[threadIdx.y][threadIdx.x] = db_sum;
+    __syncthreads();
+    // Warp w (= ty) reduces column w of the tile: lane l holds row-group l's partial sum.
+    const int w = threadIdx.y;
+    float reg_dg = s_dg[lane][w], reg_db = s_db[lane][w];
+#pragma unroll
+    for (int delta = GB_BY >> 1; delta >= 1; delta >>= 1) {
+        reg_dg += __shfl_xor_sync(0xffffffffu, reg_dg, delta);
+        reg_db += __shfl_xor_sync(0xffffffffu, reg_db, delta);
+    }
+    const int out = blockIdx.x * GB_BX + w;
+    if (lane == 0 && out < n_cols) {
+        dgamma[out] = reg_dg;
+        dbeta[out] = reg_db;
+    }
+}
+
 // Backward of softmax over the last dimension: dx = y * (dy - sum(dy * y)),
 // PyTorch's _softmax_backward_data. One row reduction and one elementwise
 // pass, in one launch; only the saved OUTPUT y is needed.
@@ -709,6 +829,22 @@ __device__ void softmax_bwd_dx(const T * y, const T * dy, T * dst, const int nco
       const TYPENAME *src, const TYPENAME *alpha, const TYPENAME *dy,          \
       TYPENAME *dst, const int n_cols, const int block_size, const float eps) { \
     layernorm_bwd_dx<TYPENAME>(src, alpha, dy, dst, n_cols, block_size, eps);  \
+  }                                                                            \
+
+#define LAYERNORM_BWD_DX_STATS_OP(TYPENAME, FN_NAME) \
+  extern "C" __global__ void FN_NAME(                                          \
+      const TYPENAME *src, const TYPENAME *alpha, const TYPENAME *dy,          \
+      const float *mean, const float *rstd, TYPENAME *dst,                     \
+      const int n_cols, const int block_size) {                                \
+    layernorm_bwd_dx_stats<TYPENAME>(src, alpha, dy, mean, rstd, dst, n_cols, block_size); \
+  }                                                                            \
+
+#define LAYERNORM_STATS_OP(TYPENAME, FN_NAME) \
+  extern "C" __global__ void FN_NAME(                                          \
+      const TYPENAME *src, TYPENAME *dst, const TYPENAME *alpha,               \
+      const TYPENAME *beta, float *mean, float *rstd,                          \
+      const int n_cols, const int block_size, const float eps) {               \
+    layernorm<TYPENAME>(src, dst, alpha, beta, n_cols, block_size, eps, mean, rstd); \
   }                                                                            \
 
 #define SOFTMAX_BWD_OP(TYPENAME, FN_NAME) \
@@ -796,6 +932,8 @@ RMSNORM_OP(double, rmsnorm_f64)
 LAYERNORM_OP(float, layernorm_f32)
 LAYERNORM_OP(double, layernorm_f64)
 LAYERNORM_BWD_DX_OP(float, layernorm_bwd_dx_f32)
+LAYERNORM_STATS_OP(float, layernorm_stats_f32)
+LAYERNORM_BWD_DX_STATS_OP(float, layernorm_bwd_dx_stats_f32)
 LAYERNORM_BWD_DX_OP(double, layernorm_bwd_dx_f64)
 SOFTMAX_BWD_OP(float, softmax_bwd_dx_f32)
 SOFTMAX_BWD_OP(double, softmax_bwd_dx_f64)

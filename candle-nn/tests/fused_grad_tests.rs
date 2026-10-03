@@ -246,6 +246,64 @@ fn linear_with_bias_cuda_matches_composed() -> Result<()> {
     Ok(())
 }
 
+/// The cuda route the cpu tests cannot reach: the f32 forward SAVES its row statistics in the
+/// op, and the backward runs two kernels from them (ATen's grad-input and GammaBeta structure).
+/// Held to the composed graph's autograd on the same device, at the trainer's width and at a
+/// ragged shape (rows not a multiple of the 256-row tile, columns not a multiple of 32); and two
+/// runs must agree bitwise (the column reduction has a fixed order, no atomics).
+#[cfg(feature = "cuda")]
+#[test]
+fn fused_layer_norm_cuda_backward_matches_autograd() -> Result<()> {
+    let dev = Device::new_cuda(0)?;
+    for (a, b, hidden) in [(4, 240, 384), (3, 7, 45)] {
+        let x0 = seeded((a, b, hidden), 2.0, &dev)?;
+        let gamma0: Vec<f32> = (0..hidden).map(|i| 1.0 + (i as f32) * 0.011).collect();
+        let beta0: Vec<f32> = (0..hidden).map(|i| (i as f32) * 0.007 - 0.2).collect();
+        let eps = 1e-5_f32;
+
+        let grads_of = |fused: bool| -> Result<(Vec<f32>, Vec<f32>, Vec<f32>)> {
+            let v = Var::from_tensor(&x0)?;
+            let g = Var::from_tensor(&Tensor::from_vec(gamma0.clone(), hidden, &dev)?)?;
+            let bb = Var::from_tensor(&Tensor::from_vec(beta0.clone(), hidden, &dev)?)?;
+            let y = if fused {
+                candle_nn::ops::layer_norm(v.as_tensor(), g.as_tensor(), bb.as_tensor(), eps)?
+            } else {
+                layer_norm_composed(v.as_tensor(), g.as_tensor(), bb.as_tensor(), eps as f64)?
+            };
+            let grads = (y * cotangent(&x0)?)?.sum_all()?.backward()?;
+            let dx = grads.get(&v).expect("dx").flatten_all()?.to_vec1()?;
+            let dg = grads.get(&g).expect("dgamma").to_vec1()?;
+            let db = grads.get(&bb).expect("dbeta").to_vec1()?;
+            Ok((dx, dg, db))
+        };
+
+        let (fx, fg, fb) = grads_of(true)?;
+        let (cx, cg, cb) = grads_of(false)?;
+        for (name, f, c) in [("dx", &fx, &cx), ("dgamma", &fg, &cg), ("dbeta", &fb, &cb)] {
+            assert_eq!(f.len(), c.len());
+            for (i, (x, y)) in f.iter().zip(c.iter()).enumerate() {
+                // dgamma / dbeta sum up to 960 rows: a relative band.
+                assert!(
+                    (x - y).abs() <= 1e-5 * (1.0 + y.abs()),
+                    "({a}, {b}, {hidden}) cuda layer_norm {name}[{i}]: fused {x} vs autograd {y}"
+                );
+            }
+        }
+        let (rx, rg, rb) = grads_of(true)?;
+        for (name, f, r) in [("dx", &fx, &rx), ("dgamma", &fg, &rg), ("dbeta", &fb, &rb)] {
+            let same = f
+                .iter()
+                .zip(r.iter())
+                .all(|(p, q)| p.to_bits() == q.to_bits());
+            assert!(
+                same,
+                "({a}, {b}, {hidden}) cuda layer_norm {name}: a rerun differs"
+            );
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn fused_backward_exists_at_all() -> Result<()> {
     // The regression this whole change exists to prevent: apply_op*_no_bwd silently DROPS the
